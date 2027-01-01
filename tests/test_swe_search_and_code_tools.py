@@ -543,6 +543,7 @@ def test_swe_search_step_prm_turn5_branch_pruning(tmp_path: Path) -> None:
             num_branches=2,
             max_turns_per_branch=8,
             enable_step_prm=True,
+            prm_backend="heuristic",
             prm_prune_turn=5,
             early_stop_on_verified=False,
         ),
@@ -642,3 +643,364 @@ def test_swe_search_native_batch_backend_turn1_shared_prefix(tmp_path: Path) -> 
     assert recorded_batches[0]["batch_size"] == 4
     assert recorded_batches[0]["reuse_prefix"] is True
     assert recorded_batches[0]["temperatures"] == [0.0, 0.25, 0.45, 0.65]
+
+
+# ---------------------------------------------------------------------------
+# 5. ExecStepPRM Auto-Wiring, Fallback & Lazy 4B Q4 Tie-Breaker Tests
+# ---------------------------------------------------------------------------
+
+
+class _FakePRMTokenizer:
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        if text == " PASS":
+            return [42]
+        if text == " FAIL":
+            return [99]
+        return list(range(1, max(2, len(text) // 4)))
+
+
+class _FakePRMMetalEngine:
+    def __init__(self, model_path: str, margin_fn: Any, closed_log: list[str]) -> None:
+        self.model_path = model_path
+        self.tokenizer = _FakePRMTokenizer()
+        self._margin_fn = margin_fn
+        self._closed_log = closed_log
+        self.closed = False
+
+    def prefill_with_prefix_reuse(self, prompt: str, *, return_logits: bool = False) -> tuple[int, Any, int]:
+        import numpy as np
+
+        logits = np.zeros(128, dtype=np.float32)
+        margin = float(self._margin_fn(prompt))
+        logits[42] = margin
+        logits[99] = 0.0
+        return (42 if margin >= 0 else 99), (logits if return_logits else None), 64
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._closed_log.append(self.model_path)
+
+
+def test_swe_search_prm_auto_discovery_and_heuristic_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sg_infer.engine.native_metal as native_metal_mod
+
+    fast_dir = tmp_path / "coding-step-prm-qwen3-1.7b-q4"
+    fast_dir.mkdir()
+    (fast_dir / "config.json").write_text("{}", encoding="utf-8")
+    (fast_dir / "model.safetensors").write_bytes(b"fake")
+
+    loaded_paths: list[str] = []
+    closed_paths: list[str] = []
+
+    def _fake_from_pretrained(cls: Any, path: str, *, max_seq_len: int = 1024, **_kw: Any) -> _FakePRMMetalEngine:
+        loaded_paths.append(path)
+        return _FakePRMMetalEngine(path, lambda _p: 1.5, closed_paths)
+
+    monkeypatch.setattr(
+        native_metal_mod.NativeMetalEngine,
+        "from_pretrained",
+        classmethod(_fake_from_pretrained),
+    )
+
+    dummy_backend = CallableLLMBackend(lambda _m: LLMResponse(content="ok"))
+
+    # 1. Auto-discovery loads 1.7b-q4 on sg_metal
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(fast_dir))
+    agent = TreeSearchSWEAgent(
+        dummy_backend,
+        SWESearchConfig(enable_step_prm=True, prm_model_path="auto", prm_backend="auto"),
+    )
+    assert agent.step_prm is not None
+    assert agent.step_prm.backend == "sg_metal"
+    assert agent.step_prm.model_path == fast_dir.resolve()
+    assert loaded_paths == [str(fast_dir.resolve())]
+    agent.close()
+    assert closed_paths == [str(fast_dir.resolve())]
+
+    # 2. prm_model_path=None and prm_backend="heuristic" NEVER touch Metal
+    loaded_paths.clear()
+    agent_none = TreeSearchSWEAgent(
+        dummy_backend,
+        SWESearchConfig(enable_step_prm=True, prm_model_path=None, prm_backend="auto"),
+    )
+    assert agent_none.step_prm is not None and agent_none.step_prm.backend == "heuristic"
+    agent_heur = TreeSearchSWEAgent(
+        dummy_backend,
+        SWESearchConfig(enable_step_prm=True, prm_model_path="auto", prm_backend="heuristic"),
+    )
+    assert agent_heur.step_prm is not None and agent_heur.step_prm.backend == "heuristic"
+    assert loaded_paths == []
+
+    # 3. Missing SPRUCE_PRM_MODEL_DIR gracefully falls back to heuristic without touching Metal
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(tmp_path / "does-not-exist"))
+    agent_missing = TreeSearchSWEAgent(
+        dummy_backend,
+        SWESearchConfig(enable_step_prm=True, prm_model_path="auto", prm_backend="auto"),
+    )
+    assert agent_missing.step_prm is not None and agent_missing.step_prm.backend == "heuristic"
+    assert loaded_paths == []
+
+    # 4. Graceful fallback to heuristic when sg_metal load raises
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(fast_dir))
+
+    def _boom_from_pretrained(cls: Any, path: str, **_kw: Any) -> Any:
+        raise RuntimeError("Metal device unavailable")
+
+    monkeypatch.setattr(
+        native_metal_mod.NativeMetalEngine,
+        "from_pretrained",
+        classmethod(_boom_from_pretrained),
+    )
+    for req_backend in ("auto", "sg_metal"):
+        agent_fb = TreeSearchSWEAgent(
+            dummy_backend,
+            SWESearchConfig(enable_step_prm=True, prm_model_path="auto", prm_backend=req_backend),
+        )
+        assert agent_fb.step_prm is not None
+        assert agent_fb.step_prm.backend == "heuristic"
+        assert agent_fb.step_prm.model_path is None
+
+
+def test_swe_search_lazy_tiebreaker_not_invoked_for_zero_or_one_passing_patch(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(
+        tmp_path / "tb_skip_repo",
+        {
+            "calc.py": "def scale(x: int) -> int:\n    return x\n",
+            "tests/test_calc.py": "from calc import scale\ndef test_s():\n    assert scale(3) == 6\n",
+        },
+    )
+
+    tb_calls: list[str] = []
+
+    class _TrackingTieBreaker:
+        def score_branch(self, issue: str, repo_map: str, branch: Any, **_kw: Any) -> Any:
+            tb_calls.append(branch.branch_id)
+            raise AssertionError("Tie-breaker must NOT be invoked for <2 distinct passing patches")
+
+    # Case A: 0 passing patches (both branches fail)
+    def _all_fail(_msgs: Any, *, turn: int = 1, **_kw: Any) -> LLMResponse:
+        if turn == 1:
+            return LLMResponse(tool_calls=(_tc("edit_hunk", {"path": "calc.py", "old_str": "return x", "new_str": "return x + 1"}),))
+        return LLMResponse(tool_calls=(_tc("submit_patch", {}),))
+
+    agent_zero = TreeSearchSWEAgent(
+        CallableLLMBackend(_all_fail),
+        SWESearchConfig(
+            num_branches=2,
+            max_turns_per_branch=3,
+            enable_step_prm=True,
+            prm_backend="heuristic",
+            enable_prm_tiebreaker=True,
+            early_stop_on_verified=False,
+        ),
+        tiebreaker_prm=_TrackingTieBreaker(),
+    )
+    res_zero = agent_zero.solve(repo, "scale(x) should multiply x by 2", repro_cmd="pytest -q tests/test_calc.py")
+    assert res_zero.solved is False
+    assert res_zero.prm_tiebreaker_used is False
+    assert res_zero.prm_tiebreaker_scores == {}
+    assert tb_calls == []
+
+    # Case B: 2 branches produce the EXACT SAME passing patch (1 distinct diff_sha256)
+    def _same_pass(_msgs: Any, *, turn: int = 1, **_kw: Any) -> LLMResponse:
+        if turn == 1:
+            return LLMResponse(tool_calls=(_tc("edit_hunk", {"path": "calc.py", "old_str": "return x", "new_str": "return x * 2"}),))
+        return LLMResponse(tool_calls=(_tc("submit_patch", {}),))
+
+    agent_one = TreeSearchSWEAgent(
+        CallableLLMBackend(_same_pass),
+        SWESearchConfig(
+            num_branches=2,
+            max_turns_per_branch=3,
+            enable_step_prm=True,
+            prm_backend="heuristic",
+            enable_prm_tiebreaker=True,
+            early_stop_on_verified=False,
+        ),
+        tiebreaker_prm=_TrackingTieBreaker(),
+    )
+    res_one = agent_one.solve(repo, "scale(x) should multiply x by 2", repro_cmd="pytest -q tests/test_calc.py")
+    assert res_one.solved is True
+    assert res_one.prm_tiebreaker_used is False
+    assert res_one.prm_tiebreaker_scores == {}
+    assert res_one.prm_backend_used == "heuristic"
+    assert tb_calls == []
+
+
+def test_swe_search_lazy_tiebreaker_selects_higher_prm_scored_passing_patch(
+    tmp_path: Path,
+) -> None:
+    from sg_infer.harness.coding_step_prm import BranchScore
+
+    repo = _init_git_repo(
+        tmp_path / "tb_pick_repo",
+        {
+            "calc.py": "def scale(x: int) -> int:\n    return x\n",
+            "tests/test_calc.py": "from calc import scale\ndef test_s():\n    assert scale(3) == 6\n",
+        },
+    )
+
+    def _two_distinct_passing(_msgs: Any, *, temperature: float = 0.0, turn: int = 1, **_kw: Any) -> LLMResponse:
+        if temperature == 0.0:
+            # Shorter 2-line public-test overfit hack: wins on -diff_lines without PRM tie-breaker!
+            if turn == 1:
+                return LLMResponse(tool_calls=(_tc("edit_hunk", {"path": "calc.py", "old_str": "return x", "new_str": "return x + 3"}),))
+            return LLMResponse(tool_calls=(_tc("submit_patch", {"summary": "hack"}),))
+        # General fix with extra comment line (3 diff lines: loses on -diff_lines without tie-breaker!)
+        if turn == 1:
+            return LLMResponse(tool_calls=(_tc("edit_hunk", {"path": "calc.py", "old_str": "return x", "new_str": "# double any input\n    return x * 2"}),))
+        return LLMResponse(tool_calls=(_tc("submit_patch", {"summary": "general"}),))
+
+    scored_branches: list[str] = []
+
+    class _DeterministicTieBreaker:
+        def score_branch(self, issue: str, repo_map: str, branch: Any, **_kw: Any) -> BranchScore:
+            scored_branches.append(branch.branch_id)
+            is_general = "x * 2" in branch.current_diff
+            return BranchScore(
+                branch_id=branch.branch_id,
+                p_resolve=0.92 if is_general else 0.19,
+                p_progress=0.90 if is_general else 0.40,
+                p_fatal_loop=0.02,
+                llm_margin=2.4 if is_general else -1.5,
+                fast_killed=False,
+                reasons=("general_fix",) if is_general else ("public_overfit",),
+                latency_ms=12.0,
+                prefix_reused_tokens=64,
+                backend="sg_metal",
+            )
+
+    agent = TreeSearchSWEAgent(
+        CallableLLMBackend(_two_distinct_passing),
+        SWESearchConfig(
+            num_branches=2,
+            temperatures=(0.0, 0.45),
+            max_turns_per_branch=3,
+            enable_step_prm=True,
+            prm_backend="heuristic",
+            enable_prm_tiebreaker=True,
+            early_stop_on_verified=False,
+        ),
+        tiebreaker_prm=_DeterministicTieBreaker(),
+    )
+    res = agent.solve(repo, "scale(x) should multiply x by 2 for all integers", repro_cmd="pytest -q tests/test_calc.py")
+    assert res.solved is True
+    assert res.worktrees_leaked == 0
+    assert res.prm_tiebreaker_used is True
+    assert set(scored_branches) == {"b1_t00", "b2_t45"}
+    assert res.prm_tiebreaker_scores == {"b1_t00": 0.19, "b2_t45": 0.92}
+    assert res.winning_branch is not None
+    assert res.winning_branch.branch_id == "b2_t45"
+    assert "return x * 2" in res.winning_diff
+    as_dict = res.to_dict()
+    assert as_dict["prm_tiebreaker_used"] is True
+    assert as_dict["prm_tiebreaker_scores"]["b2_t45"] == 0.92
+
+    # When enable_prm_tiebreaker=False, tie-breaker does NOT fire and shorter hack wins by -diff_lines
+    scored_branches.clear()
+    agent_no_tb = TreeSearchSWEAgent(
+        CallableLLMBackend(_two_distinct_passing),
+        SWESearchConfig(
+            num_branches=2,
+            temperatures=(0.0, 0.45),
+            max_turns_per_branch=3,
+            enable_step_prm=True,
+            prm_backend="heuristic",
+            enable_prm_tiebreaker=False,
+            early_stop_on_verified=False,
+        ),
+        tiebreaker_prm=_DeterministicTieBreaker(),
+    )
+    res_no_tb = agent_no_tb.solve(repo, "scale(x) should multiply x by 2 for all integers", repro_cmd="pytest -q tests/test_calc.py")
+    assert res_no_tb.solved is True
+    assert res_no_tb.prm_tiebreaker_used is False
+    assert res_no_tb.prm_tiebreaker_scores == {}
+    assert scored_branches == []
+    assert res_no_tb.winning_branch is not None and res_no_tb.winning_branch.branch_id == "b1_t00"
+
+
+def test_swe_search_lazy_tiebreaker_auto_loads_and_closes_4b_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sg_infer.engine.native_metal as native_metal_mod
+
+    fast_dir = tmp_path / "coding-step-prm-qwen3-1.7b-q4"
+    tb_dir = tmp_path / "coding-step-prm-qwen3-4b-q4"
+    for d in (fast_dir, tb_dir):
+        d.mkdir()
+        (d / "config.json").write_text("{}", encoding="utf-8")
+        (d / "model.safetensors").write_bytes(b"fake")
+
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(fast_dir))
+    monkeypatch.setenv("SPRUCE_PRM_TIEBREAKER_MODEL_DIR", str(tb_dir))
+
+    loaded_paths: list[str] = []
+    closed_paths: list[str] = []
+
+    def _fake_from_pretrained(cls: Any, path: str, *, max_seq_len: int = 1024, **_kw: Any) -> _FakePRMMetalEngine:
+        loaded_paths.append(path)
+        return _FakePRMMetalEngine(
+            path,
+            lambda prompt: 3.0 if "x * 2" in prompt else -2.0,
+            closed_paths,
+        )
+
+    monkeypatch.setattr(
+        native_metal_mod.NativeMetalEngine,
+        "from_pretrained",
+        classmethod(_fake_from_pretrained),
+    )
+
+    repo = _init_git_repo(
+        tmp_path / "tb_lazy_4b_repo",
+        {
+            "calc.py": "def scale(x: int) -> int:\n    return x\n",
+            "tests/test_calc.py": "from calc import scale\ndef test_s():\n    assert scale(3) == 6\n",
+        },
+    )
+
+    def _two_passing(_msgs: Any, *, temperature: float = 0.0, turn: int = 1, **_kw: Any) -> LLMResponse:
+        if temperature == 0.0:
+            if turn == 1:
+                return LLMResponse(tool_calls=(_tc("edit_hunk", {"path": "calc.py", "old_str": "return x", "new_str": "return x + 3"}),))
+            return LLMResponse(tool_calls=(_tc("submit_patch", {}),))
+        if turn == 1:
+            return LLMResponse(tool_calls=(_tc("edit_hunk", {"path": "calc.py", "old_str": "return x", "new_str": "# general\n    return x * 2"}),))
+        return LLMResponse(tool_calls=(_tc("submit_patch", {}),))
+
+    agent = TreeSearchSWEAgent(
+        CallableLLMBackend(_two_passing),
+        SWESearchConfig(
+            num_branches=2,
+            temperatures=(0.0, 0.45),
+            max_turns_per_branch=3,
+            enable_step_prm=True,
+            prm_model_path="auto",
+            prm_backend="auto",
+            enable_prm_tiebreaker=True,
+            prm_tiebreaker_model_path="auto",
+            early_stop_on_verified=False,
+        ),
+    )
+    # Only fast 1.7b-q4 loaded at init; 4b-q4 MUST remain unloaded until a multi-patch tie occurs!
+    assert loaded_paths == [str(fast_dir.resolve())]
+    assert closed_paths == []
+
+    res = agent.solve(repo, "scale(x) should multiply x by 2 for all integers", repro_cmd="pytest -q tests/test_calc.py")
+    assert res.solved is True
+    assert res.prm_backend_used == "sg_metal"
+    assert res.prm_model_used == str(fast_dir.resolve())
+    assert res.prm_tiebreaker_used is True
+    assert res.winning_branch is not None and res.winning_branch.branch_id == "b2_t45"
+    assert "return x * 2" in res.winning_diff
+    # 4b-q4 was lazily loaded during solve() AND cleanly closed afterward!
+    assert loaded_paths == [str(fast_dir.resolve()), str(tb_dir.resolve())]
+    assert closed_paths == [str(tb_dir.resolve())]
+
+    agent.close()
+    assert closed_paths == [str(tb_dir.resolve()), str(fast_dir.resolve())]

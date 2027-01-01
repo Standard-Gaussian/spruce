@@ -130,11 +130,67 @@ from sg_infer.runtime.protocols import (
 )
 from sg_infer.server.prefix_cache import BranchDropStats, RadixPrefixCache
 
-DEFAULT_SG_CONTEXT_ROOT = Path(os.environ.get("SG_CONTEXT_ROOT", str(Path.home() / ".cache" / "sg-infer" / "context_memory")))
-DEFAULT_ADAPTIVE_TTC_ROOT = Path(os.environ.get("SG_ADAPTIVE_TTC_ROOT", str(Path.home() / ".cache" / "sg-infer" / "adaptive_ttc")))
-DEFAULT_BREAKOUT_RESEARCH_ROOT = Path(os.environ.get("SG_RESEARCH_ROOT", str(Path.home() / ".cache" / "sg-infer" / "research")))
-DEFAULT_POSTTRAIN_FOLDED_ROOT = Path(os.environ.get("SG_FOLDED_MODELS_ROOT", str(Path.home() / ".cache" / "sg-infer" / "folded_models")))
-DEFAULT_POSTTRAIN_UNIFIED_ADAPTERS_ROOT = Path(os.environ.get("SG_UNIFIED_ADAPTERS_ROOT", str(Path.home() / ".cache" / "sg-infer" / "unified_adapters")))
+DEFAULT_SG_CONTEXT_ROOT = Path("/path/to/spruce/research/context_memory")
+DEFAULT_ADAPTIVE_TTC_ROOT = Path("/path/to/spruce/research/adaptive_ttc")
+DEFAULT_BREAKOUT_RESEARCH_ROOT = Path("/path/to/spruce/research")
+DEFAULT_POSTTRAIN_FOLDED_ROOT = Path("/path/to/spruce/posttrain/results/folded_models")
+DEFAULT_POSTTRAIN_UNIFIED_ADAPTERS_ROOT = Path("/path/to/spruce/posttrain/results/unified_adapters")
+
+_DISABLE_SCOPE_VALUES: frozenset[str] = frozenset({"", "none", "off", "false", "disabled"})
+
+
+def _default_global_user_db_path() -> Path:
+    return Path.home() / ".local" / "share" / "standard-gaussian" / "user_memory.sqlite"
+
+
+def _default_user_profile_md_path() -> Path:
+    return Path.home() / ".local" / "share" / "standard-gaussian" / "USER_PROFILE.md"
+
+
+def _resolve_global_user_db_path(value: str | Path | None) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if raw.lower() in _DISABLE_SCOPE_VALUES:
+        return None
+    if raw == ":memory:":
+        return ":memory:"
+    if raw.lower() == "auto":
+        env_override = os.environ.get("SG_GLOBAL_USER_DB_PATH")
+        if env_override is not None:
+            env_raw = env_override.strip()
+            if env_raw.lower() in _DISABLE_SCOPE_VALUES:
+                return None
+            if env_raw == ":memory:":
+                return ":memory:"
+            if env_raw.lower() == "auto":
+                return "auto"
+            return str(Path(env_raw).expanduser())
+        return "auto"
+    return str(Path(raw).expanduser())
+
+
+def _resolve_profile_md_path(
+    value: str | Path | None,
+    resolved_global_db: str | None = None,
+) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if raw.lower() in _DISABLE_SCOPE_VALUES:
+        return None
+    if raw.lower() == "auto":
+        env_override = os.environ.get("SG_USER_PROFILE_MD_PATH")
+        if env_override is not None:
+            env_raw = env_override.strip()
+            if env_raw.lower() in _DISABLE_SCOPE_VALUES:
+                return None
+            if env_raw.lower() != "auto":
+                return str(Path(env_raw).expanduser())
+        if resolved_global_db is None or resolved_global_db == ":memory:":
+            return None
+        return str(_default_user_profile_md_path())
+    return str(Path(raw).expanduser())
 
 _FLAGSHIP_B_WEIGHTS_GIB = 17.65  # Qwen3-4B (2.11 GiB) + Gemma-4-26B-A4B (15.54 GiB)
 _L3_JACCARD_STOPWORDS: frozenset[str] = frozenset(
@@ -533,6 +589,8 @@ class AssistantStackConfig:
     kv_cache_mode: str = "kivi_q4"
     memory_backend: str = "auto"  # "auto" | "sg_context" | "builtin" | "none" | "custom" | <plugin>
     memory_dir: str | None = None
+    global_user_db_path: str | None = None
+    profile_md_path: str | None = None
     workspace_root: str = "."
     enable_cascade: bool = False
     enable_dynamic_tool_router: bool = True
@@ -589,6 +647,10 @@ class AssistantStackConfig:
             self.wiki_ssd_index_dir = None
         if self.wiki_ssd_index_dir is not None:
             self.enable_wiki_sidecar = True
+        if self.global_user_db_path is not None and not str(self.global_user_db_path).strip():
+            self.global_user_db_path = None
+        if self.profile_md_path is not None and not str(self.profile_md_path).strip():
+            self.profile_md_path = None
         if self.adapter_fuse_mode not in ("bf16_fold_quant", "hotswap", "none"):
             raise ValueError(
                 f"adapter_fuse_mode must be 'bf16_fold_quant', 'hotswap', or 'none'; "
@@ -1623,6 +1685,158 @@ class BuiltInMemoryProvider:
             unverified_write_blocks=unverified_write_blocks,
         )
 
+    def observe_turn(
+        self,
+        user_text: str,
+        assistant_text: str = "",
+        *,
+        session_id: str = "default",
+        tool_trace: str = "",
+        project_hint: bool = False,
+    ) -> dict[str, Any]:
+        del user_text, assistant_text, tool_trace, project_hint
+        return {
+            "session_id": session_id,
+            "episode_ids": [],
+            "events": [],
+            "blocked_signals": [],
+            "latency_ms": 0.0,
+        }
+
+    def consolidate_session(
+        self,
+        session_id: str,
+        *,
+        generate_fn: Any = None,
+        sync_markdown: bool = True,
+    ) -> dict[str, Any]:
+        del generate_fn, sync_markdown
+        return {
+            "session_id": session_id,
+            "episodes_scanned": 0,
+            "llm_signals_extracted": 0,
+            "llm_signals_rejected_ungrounded": 0,
+            "events": [],
+            "l0_promoted_keys": [],
+            "l0_demoted_keys": [],
+            "profile_md_path": None,
+        }
+
+    def recall_federated_raw(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_overridden: bool = False,
+    ) -> list[dict[str, Any]]:
+        del include_overridden
+        if top_k <= 0:
+            return []
+        blocks = self.recall(query, top_k=top_k, min_trust=TrustTier.VERIFIED_L2_FACT)
+        return [
+            {
+                "fact_id": blk.evidence_ref or blk.canonical_key or "",
+                "scope": "project_workspace",
+                "subject": blk.entity_key or "workspace",
+                "predicate": blk.fact_key or "fact",
+                "value": blk.effective_value,
+                "text": blk.content,
+                "score": 1.0,
+                "valid_from": float(blk.timestamp),
+                "overridden": False,
+            }
+            for blk in blocks
+        ]
+
+    def recall_federated(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_overridden: bool = False,
+    ) -> list[ProvenanceBlock]:
+        del include_overridden
+        if top_k <= 0:
+            return []
+        return self.recall(query, top_k=top_k, min_trust=TrustTier.VERIFIED_L2_FACT)
+
+    def undo_event(self, event_id: str) -> bool:
+        del event_id
+        return False
+
+    def recent_memory_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        del limit
+        return []
+
+    def export_profile_markdown(self, path: str | Path | None = None) -> str:
+        with self._lock:
+            raw = self.store.read_user().strip()
+            md = f"# User Profile\n\n{raw}\n" if raw else "# User Profile\n"
+            if path is not None:
+                out = Path(path).expanduser()
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(md, encoding="utf-8")
+            return md
+
+    def sync_from_markdown(self, md_text_or_path: str | Path) -> dict[str, int]:
+        del md_text_or_path
+        return {"added": 0, "updated": 0, "retracted": 0, "unchanged": 0}
+
+    def profile_summary(self) -> dict[str, Any]:
+        with self._lock:
+            snap = self.snapshot_l0_profile()
+            return {
+                "backend": "builtin",
+                "global_db_path": None,
+                "project_db_path": str(self.root_dir),
+                "global_active_facts": 0,
+                "project_active_facts": len(self._facts),
+                "l0_pinned_count": len(
+                    [ln for ln in self.store.read_user().splitlines() if ln.strip()]
+                ),
+                "l0_estimated_tokens": max(1, (len(snap) + 3) // 4) if snap else 0,
+                "l0_snapshot_sha256": self._frozen_l0_sha256,
+                "events_recorded": 0,
+            }
+
+    def refresh_l0_snapshot(self) -> str:
+        """Refresh the frozen L0 Block-0 snapshot strictly at a session boundary."""
+        with self._lock:
+            self._frozen_l0_snapshot = None
+            self._frozen_l0_sha256 = ""
+            return self.snapshot_l0_profile()
+
+    def unfold_trace(
+        self,
+        handle_or_ref_id: str,
+        *,
+        line_query: str | None = None,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        del line_query, max_tokens
+        return {
+            "handle": str(handle_or_ref_id),
+            "found": False,
+            "content": "",
+            "turns": [],
+        }
+
+    def pin_file_span(
+        self,
+        path: str,
+        start_line: int,
+        end_line: int,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return {
+            "pinned": False,
+            "path": str(path),
+            "start_line": int(start_line),
+            "end_line": int(end_line),
+            "reason": "unsupported_in_builtin_memory",
+            "metadata": dict(kwargs),
+        }
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -1641,7 +1855,7 @@ class BuiltInMemoryProvider:
 
 
 class SGContextMemoryProvider:
-    """``MemoryProvider`` bridging an optional local ``sg_context`` installation via
+    """``MemoryProvider`` bridging ``/path/to/spruce/research/context_memory/sg_context`` via
     ``RuntimeMemoryBridge`` + ``load_metal_safe_embedder()`` (`backend="numpy"` Apple Accelerate
     AMX, `MRR=0.972`, `mlx_imported=False`, `sq8` quantized vectors — strictly zero `mx.cpu`
     or CoreML ANE).
@@ -1667,10 +1881,23 @@ class SGContextMemoryProvider:
         embedder: Any | None = None,
         quant_mode: str = "sq8",
         require_neural_embedder: bool = False,
+        global_user_db_path: str | Path | None = None,
+        profile_md_path: str | Path | None = None,
+        repo_root: str | Path | None = None,
     ) -> None:
         self.sg_context_root = Path(sg_context_root).expanduser()
         self.db_path = str(db_path)
         self.quant_mode = str(quant_mode or "sq8")
+        self.global_user_db_path: str | None = _resolve_global_user_db_path(global_user_db_path)
+        self.profile_md_path: str | None = _resolve_profile_md_path(
+            profile_md_path, resolved_global_db=self.global_user_db_path
+        )
+
+        self.repo_root: str | None = (
+            str(Path(repo_root).expanduser().resolve())
+            if repo_root is not None and str(repo_root).strip()
+            else None
+        )
         self.write_gate = write_gate or EviMemWriteGate()
         self._lock = threading.RLock()
         self._bridge: Any | None = None
@@ -1697,11 +1924,36 @@ class SGContextMemoryProvider:
                         f"Forbidden embedder backend {emb_backend!r}: must use Accelerate AMX numpy."
                     )
                 _patch_numpy_embedder_gelu_if_no_scipy(resolved_embedder)
-                self._bridge = bridge_cls(
-                    db_path=self.db_path,
-                    embedder=resolved_embedder,
-                    quant_mode=self.quant_mode,
-                )
+                bridge_kwargs: dict[str, Any] = {
+                    "db_path": self.db_path,
+                    "embedder": resolved_embedder,
+                    "quant_mode": self.quant_mode,
+                }
+                try:
+                    sig_target = (
+                        bridge_cls.__init__ if isinstance(bridge_cls, type) else bridge_cls
+                    )
+                    init_params = inspect.signature(sig_target).parameters
+                    accepts_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in init_params.values()
+                    )
+                except (TypeError, ValueError):
+                    init_params = {}
+                    accepts_var_kw = False
+
+                optional_kwargs: dict[str, Any] = {}
+                if self.global_user_db_path is not None:
+                    optional_kwargs["global_user_db_path"] = self.global_user_db_path
+                if self.profile_md_path is not None:
+                    optional_kwargs["profile_md_path"] = self.profile_md_path
+                if self.repo_root is not None:
+                    optional_kwargs["repo_root"] = self.repo_root
+
+                for opt_key, opt_val in optional_kwargs.items():
+                    if accepts_var_kw or opt_key in init_params:
+                        bridge_kwargs[opt_key] = opt_val
+
+                self._bridge = bridge_cls(**bridge_kwargs)
                 self._store = self._bridge.store
             except Exception as exc:  # noqa: BLE001
                 err = f"{type(exc).__name__}: {exc}"
@@ -1793,6 +2045,337 @@ class SGContextMemoryProvider:
                 self._frozen_l0_sha256 = str(self._bridge.l0_snapshot_sha256)
             return self._frozen_l0_snapshot
 
+    def refresh_l0_snapshot(self) -> str:
+        """Refresh the frozen L0 Block-0 snapshot strictly at a session boundary (never mid-chat)."""
+        with self._lock:
+            self._frozen_l0_snapshot = None
+            self._frozen_l0_sha256 = ""
+            if self._fallback is not None:
+                snap = self._fallback.refresh_l0_snapshot()
+                self._frozen_l0_snapshot = snap
+                self._frozen_l0_sha256 = self._fallback._frozen_l0_sha256
+                return snap
+            assert self._bridge is not None
+            if hasattr(self._bridge, "refresh_l0_snapshot"):
+                self._frozen_l0_snapshot = str(self._bridge.refresh_l0_snapshot())
+            else:
+                if hasattr(self._bridge, "_frozen_l0_rendered"):
+                    self._bridge._frozen_l0_rendered = None
+                self._frozen_l0_snapshot = str(self._bridge.snapshot_l0_profile())
+            self._frozen_l0_sha256 = str(getattr(self._bridge, "l0_snapshot_sha256", ""))
+            return self._frozen_l0_snapshot
+
+    @staticmethod
+    def _federated_hits_to_blocks(hits: Sequence[Any]) -> list[ProvenanceBlock]:
+        """Convert `FederatedFactHit`s to `ProvenanceBlock`s preserving `PROJECT_WORKSPACE > GLOBAL_USER`."""
+        if not hits:
+            return []
+        max_global_ts = max(
+            (
+                float(h.fact.valid_from)
+                for h in hits
+                if str(h.scope.value if hasattr(h.scope, "value") else h.scope)
+                != "project_workspace"
+            ),
+            default=0.0,
+        )
+        blocks: list[ProvenanceBlock] = []
+        for hit in hits:
+            fact = hit.fact
+            scope_val = str(hit.scope.value if hasattr(hit.scope, "value") else hit.scope)
+            is_project = scope_val == "project_workspace"
+            source = "sg_context:project_l2" if is_project else "sg_context:global_l2"
+            entity_key = None if fact.subject == "workspace" else fact.subject
+            raw_ts = float(fact.valid_from)
+            # Keep both project and global L2 at VERIFIED_L2_FACT so LIVE_TOOL_OUTPUT and
+            # ACTIVE_USER_TURN still win, while boosting project timestamp so PROJECT_WORKSPACE
+            # deterministically overrides GLOBAL_USER under resolve_provenance_conflicts().
+            eff_ts = max(raw_ts + 1e6, max_global_ts + 1.0) if is_project else raw_ts
+            blocks.append(
+                ProvenanceBlock(
+                    content=fact.text,
+                    trust_tier=TrustTier.VERIFIED_L2_FACT,
+                    source=source,
+                    fact_key=fact.predicate,
+                    entity_key=entity_key,
+                    value=fact.obj,
+                    timestamp=eff_ts,
+                    evidence_ref=str(fact.source_episode_id),
+                    stale_superseded=bool(getattr(hit, "overridden_by_project", False)),
+                )
+            )
+        return blocks
+
+    def observe_turn(
+        self,
+        user_text: str,
+        assistant_text: str = "",
+        *,
+        session_id: str = "default",
+        tool_trace: str = "",
+        project_hint: bool = False,
+    ) -> Any:
+        """Passively ingest a chat turn into L1/L2 + next-session L0 (never mutates active Block 0)."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.observe_turn(
+                    user_text,
+                    assistant_text,
+                    session_id=session_id,
+                    tool_trace=tool_trace,
+                    project_hint=project_hint,
+                )
+            if self._bridge is not None and hasattr(self._bridge, "observe_turn"):
+                return self._bridge.observe_turn(
+                    user_text,
+                    assistant_text,
+                    session_id=session_id,
+                    tool_trace=tool_trace,
+                    project_hint=project_hint,
+                )
+            return {
+                "session_id": session_id,
+                "episode_ids": [],
+                "events": [],
+                "blocked_signals": [],
+                "latency_ms": 0.0,
+            }
+
+    def consolidate_session(
+        self,
+        session_id: str,
+        *,
+        generate_fn: Any = None,
+        sync_markdown: bool = True,
+    ) -> Any:
+        """Run end-of-session profile consolidation and optional USER_PROFILE.md sync."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.consolidate_session(
+                    session_id,
+                    generate_fn=generate_fn,
+                    sync_markdown=sync_markdown,
+                )
+            if self._bridge is not None and hasattr(self._bridge, "consolidate_session"):
+                return self._bridge.consolidate_session(
+                    session_id,
+                    generate_fn=generate_fn,
+                    sync_markdown=sync_markdown,
+                )
+            return {
+                "session_id": session_id,
+                "episodes_scanned": 0,
+                "llm_signals_extracted": 0,
+                "llm_signals_rejected_ungrounded": 0,
+                "events": [],
+                "l0_promoted_keys": [],
+                "l0_demoted_keys": [],
+                "profile_md_path": None,
+            }
+
+    def recall_federated_raw(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_overridden: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Recall raw federated fact dicts across Project and Global User memory."""
+        if top_k <= 0:
+            return []
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.recall_federated_raw(
+                    query, top_k=top_k, include_overridden=include_overridden
+                )
+            assert self._bridge is not None
+            if hasattr(self._bridge, "recall_federated"):
+                hits = self._bridge.recall_federated(
+                    query,
+                    top_k=max(1, int(top_k)),
+                    include_overridden=bool(include_overridden),
+                )
+                return [
+                    {
+                        "fact_id": str(hit.fact.fact_id),
+                        "scope": str(
+                            hit.scope.value if hasattr(hit.scope, "value") else hit.scope
+                        ),
+                        "subject": str(hit.fact.subject),
+                        "predicate": str(hit.fact.predicate),
+                        "value": str(hit.fact.obj),
+                        "text": str(hit.fact.text),
+                        "score": float(hit.score),
+                        "valid_from": float(hit.fact.valid_from),
+                        "overridden": bool(getattr(hit, "overridden_by_project", False)),
+                    }
+                    for hit in hits
+                ]
+            rec = self._bridge.recall(
+                query,
+                top_k=max(1, int(top_k)),
+                include_episodes=False,
+                include_procedures=False,
+            )
+            fallback_scope = (
+                "project_workspace" if self.global_user_db_path is not None else "global_user"
+            )
+            return [
+                {
+                    "fact_id": str(fact.fact_id),
+                    "scope": fallback_scope,
+                    "subject": str(fact.subject),
+                    "predicate": str(fact.predicate),
+                    "value": str(fact.obj),
+                    "text": str(fact.text),
+                    "score": float(score),
+                    "valid_from": float(fact.valid_from),
+                    "overridden": False,
+                }
+                for fact, score in rec.l2_facts
+            ]
+
+    def recall_federated(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_overridden: bool = False,
+    ) -> list[ProvenanceBlock]:
+        """Recall federated facts as `ProvenanceBlock`s (`PROJECT_WORKSPACE > GLOBAL_USER`)."""
+        if top_k <= 0:
+            return []
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.recall_federated(
+                    query, top_k=top_k, include_overridden=include_overridden
+                )
+            assert self._bridge is not None
+            if hasattr(self._bridge, "recall_federated"):
+                hits = self._bridge.recall_federated(
+                    query,
+                    top_k=max(1, int(top_k)),
+                    include_overridden=bool(include_overridden),
+                )
+                blocks = self._federated_hits_to_blocks(hits)
+                if include_overridden:
+                    return blocks[:top_k]
+                resolved, _ = resolve_provenance_conflicts(blocks)
+                return resolved[:top_k]
+            return self.recall(query, top_k=top_k, min_trust=TrustTier.VERIFIED_L2_FACT)
+
+    def undo_event(self, event_id: str) -> bool:
+        """Reverse a reversible profile `MemoryEvent` by `event_id`."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.undo_event(event_id)
+            if self._bridge is not None and hasattr(self._bridge, "undo_event"):
+                return bool(self._bridge.undo_event(event_id))
+            return False
+
+    def recent_memory_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent profile `MemoryEvent` records as serializable dicts (newest first)."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.recent_memory_events(limit=limit)
+            if self._bridge is None or not hasattr(self._bridge, "recent_memory_events"):
+                return []
+            events = self._bridge.recent_memory_events(limit=max(1, int(limit)))
+            out: list[dict[str, Any]] = []
+            for ev in events:
+                if isinstance(ev, Mapping):
+                    out.append(dict(ev))
+                elif hasattr(ev, "to_dict") and callable(ev.to_dict):
+                    out.append(dict(ev.to_dict()))
+                else:
+                    out.append({"event": str(ev)})
+            return out
+
+    def export_profile_markdown(self, path: str | Path | None = None) -> str:
+        """Render (and optionally write) human-readable `USER_PROFILE.md`."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.export_profile_markdown(path=path)
+            if self._bridge is not None and hasattr(self._bridge, "export_profile_markdown"):
+                resolved_path = Path(path).expanduser() if path is not None else None
+                return str(self._bridge.export_profile_markdown(path=resolved_path))
+            return ""
+
+    def sync_from_markdown(self, md_text_or_path: str | Path) -> dict[str, int]:
+        """Synchronize edits from `USER_PROFILE.md` text or file path back into L0 & L2."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.sync_from_markdown(md_text_or_path)
+            if self._bridge is not None and hasattr(self._bridge, "sync_from_markdown"):
+                arg: str | Path = md_text_or_path
+                if isinstance(md_text_or_path, Path):
+                    arg = md_text_or_path.expanduser()
+                elif isinstance(md_text_or_path, str) and "\n" not in md_text_or_path:
+                    expanded = Path(md_text_or_path).expanduser()
+                    if expanded.is_file():
+                        arg = expanded
+                return dict(self._bridge.sync_from_markdown(arg))
+            return {"added": 0, "updated": 0, "retracted": 0, "unchanged": 0}
+
+    def profile_summary(self) -> dict[str, Any]:
+        """Return compact user-profile telemetry across global & project scopes."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.profile_summary()
+            if self._bridge is not None and hasattr(self._bridge, "profile_summary"):
+                return dict(self._bridge.profile_summary())
+            return {
+                "global_active_facts": 0,
+                "project_active_facts": 0,
+                "l0_pinned_count": 0,
+                "events_recorded": 0,
+            }
+
+    def unfold_trace(
+        self,
+        handle_or_ref_id: str,
+        *,
+        line_query: str | None = None,
+        max_tokens: int = 1024,
+    ) -> Any:
+        """Re-expand a folded trace/branch handle via `CodingReFoldSession` or ReFold archive."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.unfold_trace(
+                    handle_or_ref_id,
+                    line_query=line_query,
+                    max_tokens=max_tokens,
+                )
+            if self._bridge is None:
+                raise KeyError(
+                    f"RuntimeMemoryBridge inactive; cannot unfold {handle_or_ref_id!r}"
+                )
+            if hasattr(self._bridge, "unfold_trace"):
+                try:
+                    return self._bridge.unfold_trace(
+                        handle_or_ref_id,
+                        line_query=line_query,
+                        max_tokens=max_tokens,
+                    )
+                except KeyError:
+                    return self.unfold_branch(handle_or_ref_id)
+            return self.unfold_branch(handle_or_ref_id)
+
+    def pin_file_span(
+        self,
+        path: str,
+        start_line: int,
+        end_line: int,
+        **kwargs: Any,
+    ) -> Any:
+        """Pin an active file line span inside the W=1024 sliding-window tail."""
+        with self._lock:
+            if self._fallback is not None:
+                return self._fallback.pin_file_span(path, start_line, end_line, **kwargs)
+            if self._bridge is not None and hasattr(self._bridge, "pin_file_span"):
+                return self._bridge.pin_file_span(path, start_line, end_line, **kwargs)
+            return None
+
     def write_fact(
         self,
         key: str,
@@ -1861,47 +2444,77 @@ class SGContextMemoryProvider:
         top_k: int = 6,
         min_trust: TrustTier = TrustTier.L1_EPISODIC_NOTE,
     ) -> list[ProvenanceBlock]:
+        if top_k <= 0:
+            return []
         with self._lock:
             if self._fallback is not None:
                 return self._fallback.recall(query, top_k=top_k, min_trust=min_trust)
 
             assert self._bridge is not None
             include_l1 = min_trust <= TrustTier.L1_EPISODIC_NOTE
-            rec = self._bridge.recall(
-                query,
-                top_k=max(1, top_k * 2),
-                include_episodes=include_l1,
-                include_procedures=False,
-            )
             blocks: list[ProvenanceBlock] = []
 
-            if min_trust <= TrustTier.VERIFIED_L2_FACT:
-                for fact, _score in rec.l2_facts:
-                    entity_key = None if fact.subject == "workspace" else fact.subject
-                    blocks.append(
-                        ProvenanceBlock(
-                            content=fact.text,
-                            trust_tier=TrustTier.VERIFIED_L2_FACT,
-                            source="sg_context:l2",
-                            fact_key=fact.predicate,
-                            entity_key=entity_key,
-                            value=fact.obj,
-                            timestamp=float(fact.valid_from),
-                            evidence_ref=str(fact.source_episode_id),
-                        )
+            if hasattr(self._bridge, "recall_federated"):
+                if min_trust <= TrustTier.VERIFIED_L2_FACT:
+                    fed_hits = self._bridge.recall_federated(
+                        query,
+                        top_k=max(1, top_k * 2),
+                        include_overridden=False,
                     )
+                    blocks.extend(self._federated_hits_to_blocks(fed_hits))
 
-            if include_l1:
-                for ep in rec.l1_episodes:
-                    blocks.append(
-                        ProvenanceBlock(
-                            content=ep.content,
-                            trust_tier=TrustTier.L1_EPISODIC_NOTE,
-                            source=f"sg_context:l1:{ep.session_id}",
-                            timestamp=float(ep.created_at),
-                            evidence_ref=str(ep.episode_id),
-                        )
+                if include_l1:
+                    rec = self._bridge.recall(
+                        query,
+                        top_k=max(1, top_k * 2),
+                        include_episodes=True,
+                        include_procedures=False,
                     )
+                    for ep in rec.l1_episodes:
+                        blocks.append(
+                            ProvenanceBlock(
+                                content=ep.content,
+                                trust_tier=TrustTier.L1_EPISODIC_NOTE,
+                                source=f"sg_context:l1:{ep.session_id}",
+                                timestamp=float(ep.created_at),
+                                evidence_ref=str(ep.episode_id),
+                            )
+                        )
+            else:
+                rec = self._bridge.recall(
+                    query,
+                    top_k=max(1, top_k * 2),
+                    include_episodes=include_l1,
+                    include_procedures=False,
+                )
+
+                if min_trust <= TrustTier.VERIFIED_L2_FACT:
+                    for fact, _score in rec.l2_facts:
+                        entity_key = None if fact.subject == "workspace" else fact.subject
+                        blocks.append(
+                            ProvenanceBlock(
+                                content=fact.text,
+                                trust_tier=TrustTier.VERIFIED_L2_FACT,
+                                source="sg_context:l2",
+                                fact_key=fact.predicate,
+                                entity_key=entity_key,
+                                value=fact.obj,
+                                timestamp=float(fact.valid_from),
+                                evidence_ref=str(fact.source_episode_id),
+                            )
+                        )
+
+                if include_l1:
+                    for ep in rec.l1_episodes:
+                        blocks.append(
+                            ProvenanceBlock(
+                                content=ep.content,
+                                trust_tier=TrustTier.L1_EPISODIC_NOTE,
+                                source=f"sg_context:l1:{ep.session_id}",
+                                timestamp=float(ep.created_at),
+                                evidence_ref=str(ep.episode_id),
+                            )
+                        )
 
         filtered = [b for b in blocks if b.trust_tier >= min_trust]
         resolved, _ = resolve_provenance_conflicts(filtered)
@@ -1923,8 +2536,9 @@ class SGContextMemoryProvider:
         with self._lock:
             if self._fallback is not None:
                 return self._fallback.forget_entity(entity, reason=reason)
-            assert self._bridge is not None
-            return dict(self._bridge.forget_entity(entity, reason=reason))
+            if self._bridge is not None and hasattr(self._bridge, "forget_entity"):
+                return dict(self._bridge.forget_entity(entity, reason=reason))
+            return {"l0_removed": 0, "l1_scrubbed": 0, "l2_retracted": 0}
 
     def retract_fact(
         self,
@@ -2305,6 +2919,9 @@ class SGContextMemoryProvider:
                     "degraded_to_builtin": True,
                     "mlx_imported": False,
                     "import_error": self.import_error,
+                    "global_user_db_path": self.global_user_db_path,
+                    "profile_md_path": self.profile_md_path,
+                    "dual_scope": bool(self.global_user_db_path is not None),
                 }
             assert self._bridge is not None
             bstats = self._bridge.stats()
@@ -2315,6 +2932,9 @@ class SGContextMemoryProvider:
                 "available": True,
                 "degraded_to_builtin": False,
                 "db_path": self.db_path,
+                "global_user_db_path": self.global_user_db_path,
+                "profile_md_path": self.profile_md_path,
+                "dual_scope": bool(self.global_user_db_path is not None),
                 "quant_mode": self.quant_mode,
                 "embedder_model_id": str(bstats.get("embedder_model_id", "unknown")),
                 "embedder_backend": emb_backend,
@@ -2459,6 +3079,126 @@ class NullMemoryProvider:
 
     def snapshot_l0_profile(self) -> str:
         return ""
+
+    def refresh_l0_snapshot(self) -> str:
+        return ""
+
+    def observe_turn(
+        self,
+        user_text: str,
+        assistant_text: str = "",
+        *,
+        session_id: str = "default",
+        tool_trace: str = "",
+        project_hint: bool = False,
+    ) -> dict[str, Any]:
+        del user_text, assistant_text, tool_trace, project_hint
+        return {
+            "session_id": session_id,
+            "episode_ids": [],
+            "events": [],
+            "blocked_signals": [],
+            "latency_ms": 0.0,
+        }
+
+    def consolidate_session(
+        self,
+        session_id: str,
+        *,
+        generate_fn: Any = None,
+        sync_markdown: bool = True,
+    ) -> dict[str, Any]:
+        del generate_fn, sync_markdown
+        return {
+            "session_id": session_id,
+            "episodes_scanned": 0,
+            "llm_signals_extracted": 0,
+            "llm_signals_rejected_ungrounded": 0,
+            "events": [],
+            "l0_promoted_keys": [],
+            "l0_demoted_keys": [],
+            "profile_md_path": None,
+        }
+
+    def recall_federated_raw(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_overridden: bool = False,
+    ) -> list[dict[str, Any]]:
+        del query, top_k, include_overridden
+        return []
+
+    def recall_federated(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_overridden: bool = False,
+    ) -> list[ProvenanceBlock]:
+        del query, top_k, include_overridden
+        return []
+
+    def undo_event(self, event_id: str) -> bool:
+        del event_id
+        return False
+
+    def recent_memory_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        del limit
+        return []
+
+    def export_profile_markdown(self, path: str | Path | None = None) -> str:
+        del path
+        return ""
+
+    def sync_from_markdown(self, md_text_or_path: str | Path) -> dict[str, int]:
+        del md_text_or_path
+        return {"added": 0, "updated": 0, "retracted": 0, "unchanged": 0}
+
+    def profile_summary(self) -> dict[str, Any]:
+        return {
+            "backend": "none",
+            "global_db_path": None,
+            "project_db_path": None,
+            "global_active_facts": 0,
+            "project_active_facts": 0,
+            "l0_pinned_count": 0,
+            "l0_estimated_tokens": 0,
+            "l0_snapshot_sha256": "",
+            "events_recorded": 0,
+        }
+
+    def unfold_trace(
+        self,
+        handle_or_ref_id: str,
+        *,
+        line_query: str | None = None,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        del line_query, max_tokens
+        return {
+            "handle": str(handle_or_ref_id),
+            "found": False,
+            "content": "",
+            "turns": [],
+        }
+
+    def pin_file_span(
+        self,
+        path: str,
+        start_line: int,
+        end_line: int,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return {
+            "pinned": False,
+            "path": str(path),
+            "start_line": int(start_line),
+            "end_line": int(end_line),
+            "reason": "unsupported_in_null_memory",
+            "metadata": dict(kwargs),
+        }
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -2880,8 +3620,8 @@ class LocalAutoEngineProvider:
             "adapter_fuse_mode": self.adapter_fuse_mode,
             "adapter_info": self._adapter_info.to_dict() if self._adapter_info else None,
             "drafter_path": self.drafter_path,
-            "tree_drafter_active": bool(
-                self._backend is not None and getattr(self._backend, "tree_drafter_decoder", None) is not None
+            "b34_drafter_active": bool(
+                self._backend is not None and getattr(self._backend, "b34_decoder", None) is not None
             ),
             "recommended_quant_bits": self._capabilities.recommended_quant_bits,
             "recommended_quant_preset": self._capabilities.recommended_quant_preset,
@@ -4264,6 +5004,7 @@ class UnifiedAssistant:
             composed_sys = f"{base_sys.strip()}\n\n{PROVENANCE_TRUST_POLICY_PROMPT}"
         else:
             composed_sys = base_sys.strip()
+        self._composed_system_prompt: str = composed_sys
 
         all_tool_schemas = self.tool_registry.to_openai_tools()
         if self.tool_router is not None and self.tool_router.should_route(all_tool_schemas):
@@ -4272,7 +5013,7 @@ class UnifiedAssistant:
             self._block0_tools = all_tool_schemas
 
         self.session = PrefixLockedSession(
-            system_prompt=composed_sys,
+            system_prompt=self._composed_system_prompt,
             tools=self._block0_tools,
             pinned_memory=self._frozen_l0_profile,
             block_size=256,
@@ -4416,12 +5157,26 @@ class UnifiedAssistant:
         if choice == "builtin":
             return BuiltInMemoryProvider(root_dir=mem_root), "builtin"
 
+        eff_global_db = (
+            self.config.global_user_db_path
+            if self.config.global_user_db_path is not None
+            else os.environ.get("SG_GLOBAL_USER_DB_PATH")
+        )
+        eff_profile_md = (
+            self.config.profile_md_path
+            if self.config.profile_md_path is not None
+            else os.environ.get("SG_USER_PROFILE_MD_PATH")
+        )
+
         if choice == "sg_context":
             return (
                 SGContextMemoryProvider(
                     db_path=mem_root / "sg_context.sqlite",
                     fallback_to_builtin=True,
                     fallback_dir=mem_root / "builtin",
+                    global_user_db_path=eff_global_db,
+                    profile_md_path=eff_profile_md,
+                    repo_root=self.workspace_root,
                 ),
                 "builtin",
             )
@@ -4433,6 +5188,9 @@ class UnifiedAssistant:
                     db_path=mem_root / "sg_context.sqlite",
                     fallback_to_builtin=True,
                     fallback_dir=mem_root / "builtin",
+                    global_user_db_path=eff_global_db,
+                    profile_md_path=eff_profile_md,
+                    repo_root=self.workspace_root,
                 ),
                 "builtin",
             )
@@ -4911,6 +5669,67 @@ class UnifiedAssistant:
         """SHA-256 fingerprint of immutable Block 0 (system + provenance policy + L0 + pinned tools)."""
         return self.session.prefix_sha256
 
+    def refresh_session_prefix(
+        self,
+        *,
+        clear_messages: bool = True,
+        refresh_memory: bool = True,
+    ) -> str:
+        """Rebuild immutable Block 0 strictly at a session boundary (NEVER call mid-session!)."""
+        prior_messages = [] if clear_messages else self.session.history
+        if (
+            refresh_memory
+            and hasattr(self.memory, "refresh_l0_snapshot")
+            and callable(self.memory.refresh_l0_snapshot)
+        ):
+            self._frozen_l0_profile = str(self.memory.refresh_l0_snapshot())
+        else:
+            self._frozen_l0_profile = str(self.memory.snapshot_l0_profile())
+
+        self.session = PrefixLockedSession(
+            system_prompt=self._composed_system_prompt,
+            tools=self._block0_tools,
+            pinned_memory=self._frozen_l0_profile,
+            block_size=256,
+            initial_messages=prior_messages if prior_messages else None,
+        )
+        self._initial_block0_sha256 = self.session.prefix_sha256
+        return self._initial_block0_sha256
+
+    def consolidate_and_refresh_session(
+        self,
+        session_id: str,
+        *,
+        sync_markdown: bool = True,
+        clear_messages: bool = True,
+    ) -> dict[str, Any]:
+        """Run session-boundary profile consolidation and rebuild Block 0 for the next session."""
+        prev_sha = self.block0_sha256
+        consolidation_payload: Any = None
+        if hasattr(self.memory, "consolidate_session") and callable(
+            self.memory.consolidate_session
+        ):
+            raw_res = self.memory.consolidate_session(
+                session_id,
+                sync_markdown=sync_markdown,
+            )
+            if hasattr(raw_res, "to_dict") and callable(raw_res.to_dict):
+                consolidation_payload = raw_res.to_dict()
+            elif isinstance(raw_res, Mapping):
+                consolidation_payload = dict(raw_res)
+            else:
+                consolidation_payload = raw_res
+
+        new_sha = self.refresh_session_prefix(clear_messages=clear_messages)
+        return {
+            "session_id": session_id,
+            "consolidation": consolidation_payload,
+            "previous_block0_sha256": prev_sha,
+            "block0_sha256": new_sha,
+            "prefix_changed": new_sha != prev_sha,
+            "messages_cleared": bool(clear_messages),
+        }
+
     def remember(
         self,
         key: str,
@@ -5033,6 +5852,8 @@ class UnifiedAssistant:
         power_state: ATTCSystemPowerState | None = None,
         on_event: Any | None = None,
         images: Sequence[Any] | None = None,
+        observe_memory: bool = True,
+        session_id: str | None = None,
     ) -> AssistantTurnResult:
         """Execute one full modular assistant turn asynchronously."""
         t0 = time.perf_counter()
@@ -5164,6 +5985,31 @@ class UnifiedAssistant:
             and turn_prefix_metrics.immutable_prefix_intact
         )
 
+        memory_events: list[dict[str, Any]] = []
+        if (
+            observe_memory
+            and hasattr(self.memory, "observe_turn")
+            and callable(self.memory.observe_turn)
+        ):
+            try:
+                obs = self.memory.observe_turn(
+                    user_prompt,
+                    active_res.final_answer,
+                    session_id=session_id or f"ua_{id(self)}",
+                )
+                raw_events = (
+                    obs.get("events")
+                    if isinstance(obs, Mapping)
+                    else getattr(obs, "events", None)
+                )
+                if raw_events:
+                    memory_events = [
+                        ev.to_dict() if hasattr(ev, "to_dict") else dict(ev)
+                        for ev in raw_events
+                    ]
+            except Exception:  # noqa: BLE001
+                pass
+
         wall_ms = (time.perf_counter() - t0) * 1000.0
         telemetry = {
             "turn_number": self._turn_count,
@@ -5179,6 +6025,7 @@ class UnifiedAssistant:
             "power_state": asdict(ps),
             "repaired_tool_calls": active_res.repaired_tool_calls,
             "deduplicated_readonly_calls": active_res.deduplicated_readonly_calls,
+            "memory_events": memory_events,
         }
 
         return AssistantTurnResult(
@@ -5212,6 +6059,8 @@ class UnifiedAssistant:
         power_state: ATTCSystemPowerState | None = None,
         on_event: Any | None = None,
         images: Sequence[Any] | None = None,
+        observe_memory: bool = True,
+        session_id: str | None = None,
     ) -> AssistantTurnResult:
         """Synchronous entry point for one modular assistant turn."""
         return _run_coro_sync(
@@ -5226,6 +6075,8 @@ class UnifiedAssistant:
                 power_state=power_state,
                 on_event=on_event,
                 images=images,
+                observe_memory=observe_memory,
+                session_id=session_id,
             )
         )
 

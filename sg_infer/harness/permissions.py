@@ -45,6 +45,9 @@ TIER0_SAFE_TOOLS: frozenset[str] = frozenset(
         "recall",
         "memory_save",
         "memory_search",
+        "search_memory",
+        "remember_fact",
+        "forget_memory",
         "unfold_trace",
     }
 )
@@ -392,6 +395,55 @@ def build_action_preview(
             category=category,
             summary=f"{tool_name} {pat!r} in {path}",
             details=f"query={pat!r} path={path}",
+            arguments=copy.deepcopy(args),
+        )
+
+    # Tier-0 local memory & trace unfolding tools
+    if tool_name == "search_memory":
+        query = args.get("query", "")
+        top_k = args.get("top_k", 6)
+        return ActionPreview(
+            tool_name=tool_name,
+            category=category,
+            summary=f"Search local memory for {query!r} (top_k={top_k})",
+            details=f"query={query!r} top_k={top_k}",
+            arguments=copy.deepcopy(args),
+        )
+
+    if tool_name == "remember_fact":
+        key = args.get("key", "")
+        val = str(args.get("value", ""))
+        scope = args.get("scope", "global")
+        val_short = val if len(val) <= 80 else val[:77] + "..."
+        return ActionPreview(
+            tool_name=tool_name,
+            category=category,
+            summary=f"Remember {scope} fact {key!r} = {val_short!r}",
+            details=f"scope={scope} key={key!r} value={val!r}",
+            arguments=copy.deepcopy(args),
+        )
+
+    if tool_name == "forget_memory":
+        topic = args.get("topic", "")
+        reason = args.get("reason", "user_requested_forget")
+        return ActionPreview(
+            tool_name=tool_name,
+            category=category,
+            summary=f"Forget memory matching {topic!r}",
+            details=f"topic={topic!r} reason={reason!r}",
+            arguments=copy.deepcopy(args),
+        )
+
+    if tool_name == "unfold_trace":
+        handle = args.get("handle", args.get("ref_id", ""))
+        line_query = args.get("line_query")
+        max_tokens = args.get("max_tokens", 1024)
+        q_tag = f" query={line_query!r}" if line_query else ""
+        return ActionPreview(
+            tool_name=tool_name,
+            category=category,
+            summary=f"Unfold trace {handle!r}{q_tag} (max_tokens={max_tokens})",
+            details=f"handle={handle!r}{q_tag} max_tokens={max_tokens}",
             arguments=copy.deepcopy(args),
         )
 

@@ -13,9 +13,11 @@ Engineered from SWE-bench Lite 300-task forensics (94/300 = 31.33%):
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -45,6 +47,8 @@ from sg_infer.harness.code_tools import (
     run_scoped_tests,
 )
 from sg_infer.harness.tool_protocol import ParsedToolCall, extract_universal_tool_calls
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TOKENS_PER_TURN = 1536
 MAX_TOKENS_PER_TURN_CAP = 2048
@@ -110,6 +114,10 @@ class SWESearchConfig:
     prm_prune_turn: int = 5
     prm_tau_prune: float = 0.35
     prm_delta_margin: float = 0.15
+    prm_model_path: str | None = "auto"
+    prm_backend: str = "auto"
+    enable_prm_tiebreaker: bool = True
+    prm_tiebreaker_model_path: str | None = "auto"
     use_batched_turn1: bool = True
 
     def __post_init__(self) -> None:
@@ -120,6 +128,12 @@ class SWESearchConfig:
         object.__setattr__(self, "max_active_context_tokens", max(512, int(self.max_active_context_tokens)))
         object.__setattr__(self, "loop_repeat_threshold", max(2, int(self.loop_repeat_threshold)))
         object.__setattr__(self, "prm_prune_turn", max(1, int(self.prm_prune_turn)))
+        norm_prm_backend = str(self.prm_backend or "auto").strip().lower()
+        if norm_prm_backend not in ("auto", "sg_metal", "mlx", "heuristic"):
+            raise ValueError(
+                f"Unsupported prm_backend {self.prm_backend!r}; expected one of 'auto', 'sg_metal', 'mlx', 'heuristic'."
+            )
+        object.__setattr__(self, "prm_backend", norm_prm_backend)
 
     def branch_temperatures(self) -> list[float]:
         temps = list(self.temperatures) if self.temperatures else [0.0]
@@ -192,7 +206,7 @@ class OpenAICompatibleBackend:
 class NativeBatchLLMBackend:
     """Zero-copy shared-prefix `B = 1..8` backend over bare-metal `NativeMetalQwen3Engine`.
 
-    Uses `NativeMetalQwen3Engine.generate_batch_shared_prefix(...)` (with `SG_KV_Q8` + `SG_HEAD_SCREEN_Q8`)
+    Uses `NativeMetalQwen3Engine.generate_batch_shared_prefix(...)` (with `SG_KV_Q8` + screened Q8 head)
     so all `K` branches on Turn 1 share ONE frozen Block-0 `<issue + repo_map>` KV prefix
     with `0 B` copied, while subsequent branch turns hit `reuse_prefix=True`.
     """
@@ -923,6 +937,10 @@ class SWESearchResult:
     elapsed_s: float
     total_format_nudges: int
     worktrees_leaked: int
+    prm_backend_used: str = ""
+    prm_model_used: str = ""
+    prm_tiebreaker_used: bool = False
+    prm_tiebreaker_scores: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -931,7 +949,134 @@ class SWESearchResult:
             "winning_diff_lines": self.winning_branch.diff_lines if self.winning_branch else 0,
             "branches": [b.to_dict() for b in self.branches], "elapsed_s": round(self.elapsed_s, 3),
             "total_format_nudges": self.total_format_nudges, "worktrees_leaked": self.worktrees_leaked,
+            "prm_backend_used": self.prm_backend_used, "prm_model_used": self.prm_model_used,
+            "prm_tiebreaker_used": self.prm_tiebreaker_used,
+            "prm_tiebreaker_scores": dict(self.prm_tiebreaker_scores),
         }
+
+
+def _resolve_prm_model_path(
+    model_path_spec: str | Path | None,
+    *,
+    kind: str = "fast",
+) -> Path | None:
+    from sg_infer.harness.coding_step_prm import (
+        discover_local_prm_model,
+        is_valid_prm_checkpoint_dir,
+    )
+
+    if model_path_spec is None:
+        return None
+    raw = str(model_path_spec).strip()
+    if not raw:
+        return None
+    if raw.lower() == "auto":
+        return discover_local_prm_model("tiebreaker" if kind == "tiebreaker" else "fast")
+    cand = Path(raw).expanduser()
+    if is_valid_prm_checkpoint_dir(cand):
+        return cand.resolve()
+    return None
+
+
+def _build_coding_step_prm(
+    *,
+    model_path_spec: str | Path | None,
+    requested_backend: str,
+    kind: str,
+    tau_prune: float,
+    delta_margin: float,
+) -> Any:
+    from sg_infer.harness.coding_step_prm import CodingStepPRM
+
+    backend_norm = str(requested_backend or "auto").strip().lower()
+    if backend_norm == "heuristic" or model_path_spec is None or not str(model_path_spec).strip():
+        return CodingStepPRM(
+            backend="heuristic",
+            tau_prune=tau_prune,
+            delta_margin=delta_margin,
+        )
+
+    resolved_path = _resolve_prm_model_path(model_path_spec, kind=kind)
+    if resolved_path is None:
+        logger.info(
+            "ExecStepPRM (%s) checkpoint not found for %r; falling back to heuristic.",
+            kind,
+            model_path_spec,
+        )
+        return CodingStepPRM(
+            backend="heuristic",
+            tau_prune=tau_prune,
+            delta_margin=delta_margin,
+        )
+
+    target_backend: Any = "sg_metal" if backend_norm == "auto" else backend_norm
+    try:
+        return CodingStepPRM(
+            model_path=resolved_path,
+            backend=target_backend,
+            tau_prune=tau_prune,
+            delta_margin=delta_margin,
+        )
+    except Exception as exc:
+        logger.warning(
+            "ExecStepPRM (%s, backend=%s, path=%s) failed to load (%s); falling back to heuristic.",
+            kind,
+            target_backend,
+            resolved_path,
+            exc,
+        )
+        return CodingStepPRM(
+            backend="heuristic",
+            tau_prune=tau_prune,
+            delta_margin=delta_margin,
+        )
+
+
+def _branch_outcome_to_trace(outcome: BranchOutcome, *, max_turns: int = 8) -> Any:
+    from sg_infer.harness.coding_step_prm import BranchTrace, TurnSnapshot
+
+    turns: list[TurnSnapshot] = []
+    if outcome.changed_files or outcome.diff.strip():
+        turns.append(
+            TurnSnapshot(
+                turn_idx=max(1, outcome.turns_used - 1),
+                tool_name="edit_hunk",
+                command_or_action=",".join(outcome.changed_files) or "patch",
+                output_tail=f"APPLIED ({outcome.diff_lines} lines)",
+                exit_code=0,
+                files_edited=outcome.changed_files,
+            )
+        )
+    passed = bool(outcome.repro_passed and outcome.regression_passed)
+    turns.append(
+        TurnSnapshot(
+            turn_idx=max(1, outcome.turns_used),
+            tool_name="run_scoped_tests",
+            command_or_action="verify_worktree",
+            output_tail=json.dumps(
+                {
+                    "passed": passed,
+                    "exit_code": 0 if passed else 1,
+                    "passed_count": 1 if passed else 0,
+                    "failed_count": 0 if passed else 1,
+                    "error_count": 0,
+                }
+            ),
+            exit_code=0 if passed else 1,
+            passed_count=1 if passed else 0,
+            failed_count=0 if passed else 1,
+            error_count=0,
+        )
+    )
+    return BranchTrace(
+        branch_id=outcome.branch_id,
+        turns=tuple(turns),
+        current_diff=outcome.diff,
+        modified_files=outcome.changed_files,
+        max_turns=max_turns,
+        ast_valid_override=True,
+        format_nudges=outcome.format_nudges,
+    )
 
 
 _SYSTEM_PROMPT = (
@@ -957,22 +1102,38 @@ class TreeSearchSWEAgent:
         config: SWESearchConfig | None = None,
         *,
         step_prm: Any | None = None,
+        tiebreaker_prm: Any | None = None,
     ) -> None:
         self.backend = backend
         self.config = config or SWESearchConfig()
         self.tools = build_swe_tool_schemas()
+        self.tiebreaker_prm = tiebreaker_prm
+        self._owns_step_prm = False
         if step_prm is not None:
             self.step_prm = step_prm
         elif self.config.enable_step_prm:
-            from sg_infer.harness.coding_step_prm import CodingStepPRM
-
-            self.step_prm = CodingStepPRM(
-                backend="heuristic",
+            self.step_prm = _build_coding_step_prm(
+                model_path_spec=self.config.prm_model_path,
+                requested_backend=self.config.prm_backend,
+                kind="fast",
                 tau_prune=self.config.prm_tau_prune,
                 delta_margin=self.config.prm_delta_margin,
             )
+            self._owns_step_prm = True
         else:
             self.step_prm = None
+
+    def close(self) -> None:
+        """Release any owned step PRM engine resources."""
+        if self._owns_step_prm and self.step_prm is not None:
+            if hasattr(self.step_prm, "close"):
+                try:
+                    self.step_prm.close()
+                except Exception:
+                    pass
+            self.step_prm = None
+            self._owns_step_prm = False
+            gc.collect()
 
     def _execute_tool(
         self, wt_root: Path, call: ParsedToolCall, folder: ActiveContextFolder, *, repro_cmd: str, counters: dict[str, int]
@@ -1032,6 +1193,7 @@ class TreeSearchSWEAgent:
         best_seen_p: float | None = None,
         has_verified_survivor: bool = False,
         can_prune_this_branch: bool = False,
+        trace_sink: dict[str, Any] | None = None,
     ) -> BranchOutcome:
         t0, folder = time.monotonic(), base_folder.clone_for_branch()
         counters, format_nudges, turns_used = {"syntax_rollbacks": 0, "tool_timeouts": 0, "loop_breaks": 0}, 0, 0
@@ -1112,6 +1274,20 @@ class TreeSearchSWEAgent:
         diff_sha = hashlib.sha256(norm_diff.encode("utf-8")).hexdigest() if norm_diff else ""
         if not submitted and not auto_captured and norm_diff and repro_passed and reg_passed:
             auto_captured = True
+        if trace_sink is not None:
+            from sg_infer.harness.coding_step_prm import BranchTrace, _check_worktree_python_ast
+
+            ast_ok = _check_worktree_python_ast(str(wt_root), diff_res.changed_files)
+            trace_sink[branch_id] = BranchTrace.from_swe_messages(
+                branch_id,
+                folder.build_messages(),
+                current_diff=diff_res.diff,
+                modified_files=diff_res.changed_files,
+                worktree_path=None,
+                max_turns=self.config.max_turns_per_branch,
+                format_nudges=format_nudges,
+                ast_valid_override=ast_ok,
+            )
         return BranchOutcome(
             branch_id=branch_id, temperature=temperature, turns_used=turns_used, format_nudges=format_nudges,
             auto_captured=auto_captured, submitted=submitted, repro_passed=repro_passed, regression_passed=reg_passed,
@@ -1122,6 +1298,174 @@ class TreeSearchSWEAgent:
             prm_pruned=prm_pruned, prm_p_resolve=prm_p_resolve,
             elapsed_s=time.monotonic() - t0, context_telemetry=folder.telemetry(),
         )
+
+    def _run_prm_tiebreaker(
+        self,
+        candidates: Sequence[BranchOutcome],
+        *,
+        issue: str,
+        repo_map_rendered: str,
+        branch_traces: Mapping[str, Any],
+        fallback_winner: BranchOutcome,
+    ) -> tuple[BranchOutcome, bool, dict[str, float]]:
+        tb_prm: Any | None = None
+        owns_tb = False
+        try:
+            if self.tiebreaker_prm is not None:
+                tb_prm = self.tiebreaker_prm
+            else:
+                backend_norm = str(self.config.prm_backend or "auto").strip().lower()
+                tb_spec = self.config.prm_tiebreaker_model_path
+                if backend_norm == "heuristic" or tb_spec is None or not str(tb_spec).strip():
+                    tb_prm = _build_coding_step_prm(
+                        model_path_spec=None,
+                        requested_backend="heuristic",
+                        kind="tiebreaker",
+                        tau_prune=self.config.prm_tau_prune,
+                        delta_margin=self.config.prm_delta_margin,
+                    )
+                    owns_tb = True
+                else:
+                    resolved_tb = _resolve_prm_model_path(tb_spec, kind="tiebreaker")
+                    if resolved_tb is not None:
+                        tb_prm = _build_coding_step_prm(
+                            model_path_spec=resolved_tb,
+                            requested_backend=backend_norm,
+                            kind="tiebreaker",
+                            tau_prune=self.config.prm_tau_prune,
+                            delta_margin=self.config.prm_delta_margin,
+                        )
+                        owns_tb = True
+                    elif self.step_prm is not None:
+                        tb_prm = self.step_prm
+                        owns_tb = False
+                    else:
+                        tb_prm = _build_coding_step_prm(
+                            model_path_spec=None,
+                            requested_backend="heuristic",
+                            kind="tiebreaker",
+                            tau_prune=self.config.prm_tau_prune,
+                            delta_margin=self.config.prm_delta_margin,
+                        )
+                        owns_tb = True
+
+            traces = [
+                branch_traces[c.branch_id]
+                if c.branch_id in branch_traces
+                else _branch_outcome_to_trace(c, max_turns=self.config.max_turns_per_branch)
+                for c in candidates
+            ]
+            turn_hint = max((c.turns_used for c in candidates), default=self.config.prm_prune_turn)
+
+            if hasattr(tb_prm, "rank_candidates") and callable(getattr(tb_prm, "rank_candidates")):
+                rank_fn = tb_prm.rank_candidates
+                rank_sig = inspect.signature(rank_fn)
+                rank_kw = {"turn": turn_hint} if ("turn" in rank_sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in rank_sig.parameters.values())) else {}
+                scored_list = list(rank_fn(issue, repo_map_rendered, traces, **rank_kw))
+            else:
+                if hasattr(tb_prm, "warm_issue_prefix") and callable(getattr(tb_prm, "warm_issue_prefix")):
+                    tb_prm.warm_issue_prefix(issue, repo_map_rendered)
+                score_fn = tb_prm.score_branch
+                score_sig = inspect.signature(score_fn)
+                score_kw = {"turn": turn_hint} if ("turn" in score_sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in score_sig.parameters.values())) else {}
+                scored_list = [score_fn(issue, repo_map_rendered, tr, **score_kw) for tr in traces]
+
+            by_bid = {str(getattr(sc, "branch_id", "")): sc for sc in scored_list}
+            scores_map: dict[str, float] = {}
+            for cand in candidates:
+                sc = by_bid.get(cand.branch_id)
+                if sc is not None:
+                    scores_map[cand.branch_id] = round(float(getattr(sc, "p_resolve", 0.0)), 6)
+
+            if not scores_map:
+                return fallback_winner, False, {}
+
+            def _rank_key(cand: BranchOutcome) -> tuple[float, float, tuple[int, int, int, int, int]]:
+                sc = by_bid.get(cand.branch_id)
+                p_res = float(getattr(sc, "p_resolve", -1.0)) if sc is not None else -1.0
+                margin = float(getattr(sc, "llm_margin", -1e9)) if sc is not None else -1e9
+                return (p_res, margin, cand.score_tuple)
+
+            best = max(candidates, key=_rank_key)
+            return best, True, scores_map
+        except Exception as exc:
+            logger.warning("ExecStepPRM tie-breaker failed (%s); retaining consensus winner.", exc)
+            return fallback_winner, False, {}
+        finally:
+            if owns_tb and tb_prm is not None:
+                if hasattr(tb_prm, "close"):
+                    try:
+                        tb_prm.close()
+                    except Exception:
+                        pass
+                del tb_prm
+                gc.collect()
+
+    def select_winning_branch(
+        self,
+        outcomes: Sequence[BranchOutcome],
+        *,
+        issue: str = "",
+        repo_map_rendered: str = "",
+        branch_traces: Mapping[str, Any] | None = None,
+    ) -> tuple[BranchOutcome | None, bool, dict[str, float]]:
+        """Select winning branch via 5-tuple consensus, lazy 4B PRM tie-breaker, and optional pairwise judge."""
+        if not outcomes:
+            return None, False, {}
+
+        vote_counts = Counter(b.diff_sha256 for b in outcomes if b.diff_sha256)
+        for b in outcomes:
+            b.consensus_votes = vote_counts[b.diff_sha256] if b.diff_sha256 else 0
+
+        non_empty = [b for b in outcomes if b.diff.strip()]
+        winner = max(non_empty or outcomes, key=lambda b: b.score_tuple)
+        prm_tiebreaker_used = False
+        prm_tiebreaker_scores: dict[str, float] = {}
+
+        passing_by_sha: dict[str, BranchOutcome] = {}
+        for cand in sorted(non_empty, key=lambda b: b.score_tuple, reverse=True):
+            if cand.diff_sha256 and cand.repro_passed and cand.regression_passed and cand.git_diff_clean:
+                if cand.diff_sha256 not in passing_by_sha:
+                    passing_by_sha[cand.diff_sha256] = cand
+        distinct_passing = list(passing_by_sha.values())
+
+        if (
+            self.config.enable_step_prm
+            and self.config.enable_prm_tiebreaker
+            and len(distinct_passing) >= 2
+        ):
+            winner, prm_tiebreaker_used, prm_tiebreaker_scores = self._run_prm_tiebreaker(
+                distinct_passing,
+                issue=issue,
+                repo_map_rendered=repo_map_rendered,
+                branch_traces=branch_traces or {},
+                fallback_winner=winner,
+            )
+
+        if not prm_tiebreaker_used and self.config.use_pairwise_judge and len(non_empty) >= 2 and winner is not None:
+            top_tier_key = (int(winner.repro_passed), int(winner.regression_passed), int(winner.git_diff_clean))
+            by_sha: dict[str, BranchOutcome] = {}
+            for cand in sorted(non_empty, key=lambda b: b.score_tuple, reverse=True):
+                if (int(cand.repro_passed), int(cand.regression_passed), int(cand.git_diff_clean)) == top_tier_key:
+                    if cand.diff_sha256 and cand.diff_sha256 not in by_sha:
+                        by_sha[cand.diff_sha256] = cand
+            tied = list(by_sha.values())
+            if len(tied) >= 2:
+                champion = tied[0]
+                for challenger in tied[1:4]:
+                    verdict = pairwise_judge_diffs(
+                        self.backend,
+                        issue,
+                        champion.diff,
+                        challenger.diff,
+                        meta_a={"branch_id": champion.branch_id, "diff_lines": champion.diff_lines, "consensus_votes": champion.consensus_votes, "changed_files": list(champion.changed_files)},
+                        meta_b={"branch_id": challenger.branch_id, "diff_lines": challenger.diff_lines, "consensus_votes": challenger.consensus_votes, "changed_files": list(challenger.changed_files)},
+                    )
+                    if verdict == "B":
+                        champion = challenger
+                winner = champion
+
+        return winner, prm_tiebreaker_used, prm_tiebreaker_scores
 
     def solve(
         self, repo_root: str | Path, issue: str, *, repro_cmd: str, regression_cmd: str | None = None, base_ref: str = "HEAD"
@@ -1167,6 +1511,7 @@ class TreeSearchSWEAgent:
         _, wt_before = _run_git(root, ["worktree", "list", "--porcelain"])
         before_count = wt_before.count("worktree ")
         outcomes: list[BranchOutcome] = []
+        branch_traces: dict[str, Any] = {}
         best_seen_p: float | None = None
         has_verified_survivor = False
         with WorktreeBranchPool(root, base_ref=base_ref) as pool:
@@ -1189,6 +1534,7 @@ class TreeSearchSWEAgent:
                         best_seen_p=best_seen_p,
                         has_verified_survivor=has_verified_survivor,
                         can_prune_this_branch=(len(temps) > 1 and (len(outcomes) > 0 or idx < len(temps))),
+                        trace_sink=branch_traces if (self.config.enable_step_prm and self.config.enable_prm_tiebreaker) else None,
                     )
                     outcomes.append(outcome)
                     if outcome.repro_passed and outcome.regression_passed and outcome.git_diff_clean and outcome.diff.strip():
@@ -1203,38 +1549,22 @@ class TreeSearchSWEAgent:
 
         _, wt_after = _run_git(root, ["worktree", "list", "--porcelain"])
         leaked = max(0, wt_after.count("worktree ") - before_count)
-        vote_counts = Counter(b.diff_sha256 for b in outcomes if b.diff_sha256)
-        for b in outcomes:
-            b.consensus_votes = vote_counts[b.diff_sha256] if b.diff_sha256 else 0
-        non_empty = [b for b in outcomes if b.diff.strip()]
-        winner = max(non_empty or outcomes, key=lambda b: b.score_tuple) if outcomes else None
-        if self.config.use_pairwise_judge and len(non_empty) >= 2 and winner is not None:
-            top_tier_key = (int(winner.repro_passed), int(winner.regression_passed), int(winner.git_diff_clean))
-            by_sha: dict[str, BranchOutcome] = {}
-            for cand in sorted(non_empty, key=lambda b: b.score_tuple, reverse=True):
-                if (int(cand.repro_passed), int(cand.regression_passed), int(cand.git_diff_clean)) == top_tier_key:
-                    if cand.diff_sha256 and cand.diff_sha256 not in by_sha:
-                        by_sha[cand.diff_sha256] = cand
-            tied = list(by_sha.values())
-            if len(tied) >= 2:
-                champion = tied[0]
-                for challenger in tied[1:4]:
-                    verdict = pairwise_judge_diffs(
-                        self.backend,
-                        issue,
-                        champion.diff,
-                        challenger.diff,
-                        meta_a={"branch_id": champion.branch_id, "diff_lines": champion.diff_lines, "consensus_votes": champion.consensus_votes, "changed_files": list(champion.changed_files)},
-                        meta_b={"branch_id": challenger.branch_id, "diff_lines": challenger.diff_lines, "consensus_votes": challenger.consensus_votes, "changed_files": list(challenger.changed_files)},
-                    )
-                    if verdict == "B":
-                        champion = challenger
-                winner = champion
+        winner, prm_tiebreaker_used, prm_tiebreaker_scores = self.select_winning_branch(
+            outcomes,
+            issue=issue,
+            repo_map_rendered=repo_map.rendered,
+            branch_traces=branch_traces,
+        )
         solved = bool(winner and winner.diff.strip() and winner.repro_passed and winner.regression_passed and winner.git_diff_clean)
+        prm_backend_used = str(getattr(self.step_prm, "backend", "") or "") if self.step_prm is not None else ""
+        step_mp = getattr(self.step_prm, "model_path", None) if self.step_prm is not None else None
+        prm_model_used = str(step_mp) if step_mp is not None else ""
         return SWESearchResult(
             solved=solved, winning_diff=winner.diff if winner else "", winning_branch=winner, branches=outcomes,
             baseline_repro=baseline_repro, elapsed_s=time.monotonic() - t0,
             total_format_nudges=sum(b.format_nudges for b in outcomes), worktrees_leaked=leaked,
+            prm_backend_used=prm_backend_used, prm_model_used=prm_model_used,
+            prm_tiebreaker_used=prm_tiebreaker_used, prm_tiebreaker_scores=prm_tiebreaker_scores,
         )
 
 

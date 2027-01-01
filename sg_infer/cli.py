@@ -12,12 +12,6 @@ import uvicorn
 from sg_infer.bench.ridge_profiler import run_ridge_profile
 from sg_infer.bench.telemetry import take_system_snapshot
 from sg_infer.config import DEFAULT_RESULTS_DIR, detect_hardware, resolve_local_model
-from sg_infer.hub import (
-    ModelDownloadError,
-    detect_bundled_drafter,
-    is_default_maple_ref,
-    resolve_maple_model,
-)
 
 app = typer.Typer(
     name="spruce",
@@ -66,12 +60,12 @@ def main(
     model: Optional[str] = typer.Option(
         None,
         "--model",
-        help="Model path or 'maple' / 'standardgaussian/maple-26b-mlx' (default, auto-downloaded on first run).",
+        help="Override default Maple-26B MLX model path.",
     ),
     drafter_path: Optional[Path] = typer.Option(
         None,
         "--drafter-path",
-        help="Override speculative drafter path (auto-detected from bundled drafter/ by default).",
+        help="Override default B34-v2.1 fast drafter path.",
     ),
     image: Optional[list[Path]] = typer.Option(
         None,
@@ -89,12 +83,9 @@ def main(
         help="Print resolved zero-knob daily stack without loading GPU weights.",
     ),
 ) -> None:
-    """Spruce: Apple Silicon Metal inference engine and terminal runtime for Maple.
-
-    Running `spruce` with no subcommand launches interactive terminal chat.
-    """
+    """Spruce / Maple local Apple Silicon terminal assistant (bare command launches chat)."""
     if ctx.invoked_subcommand is None:
-        _run_terminal_chat(
+        chat(
             workspace=workspace,
             safe=safe,
             yolo=yolo,
@@ -246,11 +237,7 @@ def _attach_agent_presence_penalty(sg_agent: Any, presence_penalty: float) -> No
 def serve(
     model: Optional[str] = typer.Option(
         None,
-        help=(
-            "Local model path, 'maple' / 'standardgaussian/maple-26b-mlx' "
-            "(default, auto-downloaded on first run), HF ID, .gguf file, .sgbundle, "
-            "'loyal-6gb', or 'mock'."
-        ),
+        help="Local model path, HF ID, .gguf file, .sgbundle, or 'loyal-6gb' alias (uses MockBackend if omitted).",
     ),
     host: str = typer.Option("127.0.0.1", help="Bind address (loopback recommended)."),
     port: int = typer.Option(8080, help="HTTP port."),
@@ -308,8 +295,8 @@ def serve(
         None,
         "--drafter-path",
         help=(
-            "Optional speculative tree drafter dir/.safetensors for lossless Metal "
-            "speculative decoding (auto-detected from bundled drafter/ when present)."
+            "Optional B34 DFlash-Tree v2 drafter dir/.safetensors for lossless Metal 4 "
+            "speculative decoding (R20 defaults: tie_margin=1.00, ultra_tie_margin=0.0)."
         ),
     ),
     arch: Optional[str] = typer.Option(
@@ -337,28 +324,9 @@ def serve(
             f"kv-cache must be one of: {', '.join(SUPPORTED_KV_CACHE_MODES)}"
         )
 
-    if model is not None and model.strip().lower() == "mock":
-        backend: Any = MockBackend(default_presence_penalty=presence_penalty)
-    else:
-        eff_drafter: Optional[Path] = drafter_path
-        if is_default_maple_ref(model):
-            try:
-                target, resolved_drafter = resolve_maple_model(
-                    model=model,
-                    drafter_path=str(drafter_path) if drafter_path is not None else None,
-                    auto_download=True,
-                )
-            except ModelDownloadError as exc:
-                typer.echo(f"ERROR: {exc}", err=True)
-                raise typer.Exit(code=1) from exc
-            eff_drafter = Path(resolved_drafter) if resolved_drafter else None
-        else:
-            assert model is not None
-            target = _resolve_cli_model_ref(model)
-            if eff_drafter is None:
-                eff_drafter = detect_bundled_drafter(target)
-
-        backend = MLXLocalBackend(
+    if model:
+        target = _resolve_cli_model_ref(model)
+        backend: Any = MLXLocalBackend(
             model_path=target,
             workspace_dir=workspace,
             default_presence_penalty=presence_penalty,
@@ -369,9 +337,11 @@ def serve(
             cerebellar_index_path=cerebellar_index,
             cerebellar_workspace=cerebellar_workspace,
             l2_drafter_path=l2_drafter,
-            drafter_path=eff_drafter,
+            drafter_path=drafter_path,
             arch=arch,
         )
+    else:
+        backend = MockBackend(default_presence_penalty=presence_penalty)
     fastapi_app = create_app(backend=backend)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
 
@@ -482,7 +452,7 @@ def pack_bundle(
     breakout_dir: Optional[Path] = typer.Option(
         None,
         "--breakout-dir",
-        help="Optional Stage 3/4 export root for automatic head & metadata discovery.",
+        help="Optional breakout-v1 Stage 3/4 export root for automatic head & metadata discovery.",
     ),
     think_prm: Optional[Path] = typer.Option(
         None,
@@ -948,7 +918,7 @@ def stack_info(
     drafter_path: Optional[Path] = typer.Option(
         None,
         "--drafter-path",
-        help="Optional DFlash-Tree v2 drafter dir/.safetensors for lossless Metal 4 speed.",
+        help="Optional B34 DFlash-Tree v2 drafter dir/.safetensors for lossless Metal 4 speed.",
     ),
     enable_web_tools: Optional[bool] = typer.Option(
         None,
@@ -1077,8 +1047,8 @@ def assistant(
         None,
         "--drafter-path",
         help=(
-            "Optional speculative tree drafter dir/.safetensors for lossless Metal "
-            "speculative decoding (auto-detected from bundled drafter/ when present)."
+            "Optional B34 DFlash-Tree v2 drafter dir/.safetensors for lossless Metal 4 "
+            "speculative decoding (R20 defaults: tie_margin=1.00, ultra_tie_margin=0.0)."
         ),
     ),
     enable_web_tools: Optional[bool] = typer.Option(
@@ -1213,7 +1183,7 @@ def _handle_chat_slash_command(
     out_stream: Any,
     color: bool,
 ) -> Literal["continue", "exit"] | None:
-    """Handle interactive Spruce slash commands (`/think`, `/web`, `/resume`, `/diff`, `/undo`, `/new`, `/image`, `/paste`, `/search`)."""
+    """Handle interactive Maple/Spruce slash commands (`/think`, `/web`, `/resume`, `/diff`, `/undo`, `/new`, `/image`)."""
     from sg_infer.terminal_ui import (
         BOLD,
         RESET,
@@ -1238,6 +1208,9 @@ def _handle_chat_slash_command(
         lines = [
             "  /think compact|full|off  Switch thinking display mode",
             "  /web on|off              Toggle live web search",
+            "  /profile [sync]          Show or sync your global USER_PROFILE.md",
+            "  /forget <topic>          Zero-leak forget a topic from local memory",
+            "  /memory [undo [id]]      List recent memory updates or undo one",
             "  /sessions                List saved sessions (~/.cache/spruce/sessions/)",
             "  /resume [num|id|last]    List or load a saved session",
             "  /diff                    Show workspace git diff or session edits",
@@ -1419,6 +1392,197 @@ def _handle_chat_slash_command(
             _emit(format_diff_output(diff_txt, color=color))
         return "continue"
 
+    if low == "/profile" or low.startswith("/profile "):
+        parts = line.strip().split(None, 1)
+        sub = parts[1].strip() if len(parts) > 1 else ""
+        if sub.lower() == "sync" or sub.lower().startswith("sync "):
+            sync_fn = getattr(session, "sync_profile_markdown", None)
+            if not callable(sync_fn):
+                msg = "  /profile sync is unavailable for this session."
+                _emit(f"{SG_PINK}{msg}{RESET}" if color else msg)
+                return "continue"
+            sync_arg = sub[4:].strip().strip("'\"") if len(sub) > 4 else ""
+            try:
+                res = sync_fn(Path(sync_arg) if sync_arg else None)
+            except Exception as exc:  # noqa: BLE001
+                _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{exc}{RESET}" if color else f"  error: {exc}")
+                return "continue"
+            if res.get("ok"):
+                counts = res.get("counts") or {}
+                added = int(counts.get("added", 0))
+                updated = int(counts.get("updated", 0))
+                retracted = int(counts.get("retracted", 0))
+                unchanged = int(counts.get("unchanged", 0))
+                p_str = str(res.get("path") or "")
+                loc = f" ({p_str})" if p_str else ""
+                summary_txt = (
+                    f"added={added}, updated={updated}, retracted={retracted}, unchanged={unchanged}"
+                )
+                if color:
+                    _emit(f"  {SG_PEACH}Synced USER_PROFILE.md{RESET}{SG_FAINT}{loc}{RESET}")
+                    _emit(f"  {SG_MUTED}{summary_txt}{RESET}")
+                else:
+                    _emit(f"  Synced USER_PROFILE.md{loc}")
+                    _emit(f"  {summary_txt}")
+            else:
+                err = str(res.get("error") or res.get("message") or "Profile sync failed.")
+                _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{err}{RESET}" if color else f"  error: {err}")
+            return "continue"
+
+        if sub:
+            msg = "  Usage: /profile [sync]"
+            _emit(f"{SG_FAINT}{msg}{RESET}" if color else msg)
+            return "continue"
+
+        get_fn = getattr(session, "get_profile", None)
+        if not callable(get_fn):
+            msg = "  /profile is unavailable for this session."
+            _emit(f"{SG_PINK}{msg}{RESET}" if color else msg)
+            return "continue"
+        try:
+            prof = get_fn()
+        except Exception as exc:  # noqa: BLE001
+            _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{exc}{RESET}" if color else f"  error: {exc}")
+            return "continue"
+        p_str = str(prof.get("path") or "")
+        md = str(prof.get("markdown") or "").strip()
+        if p_str:
+            _emit(
+                f"  {BOLD}{SG_BLUE}USER_PROFILE.md{RESET}  {SG_FAINT}{p_str}{RESET}"
+                if color
+                else f"  USER_PROFILE.md  {p_str}"
+            )
+        else:
+            _emit(
+                f"  {BOLD}{SG_BLUE}USER_PROFILE.md{RESET}"
+                if color
+                else "  USER_PROFILE.md"
+            )
+        if md:
+            for md_line in md.splitlines():
+                _emit(f"  {SG_MUTED}{md_line}{RESET}" if color else f"  {md_line}")
+        else:
+            empty_msg = "  (No global profile facts recorded yet.)"
+            _emit(f"{SG_FAINT}{empty_msg}{RESET}" if color else empty_msg)
+        hint = "  Use /profile sync after editing the file."
+        _emit(f"{SG_FAINT}{hint}{RESET}" if color else hint)
+        return "continue"
+
+    if low == "/forget" or low.startswith("/forget "):
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            msg = "  Usage: /forget <topic>  (zero-leak delete across global and project memory)"
+            _emit(f"{SG_FAINT}{msg}{RESET}" if color else msg)
+            return "continue"
+        topic = parts[1].strip()
+        forget_fn = getattr(session, "forget_memory", None)
+        if not callable(forget_fn):
+            msg = "  /forget is unavailable for this session."
+            _emit(f"{SG_PINK}{msg}{RESET}" if color else msg)
+            return "continue"
+        try:
+            res = forget_fn(topic)
+        except Exception as exc:  # noqa: BLE001
+            _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{exc}{RESET}" if color else f"  error: {exc}")
+            return "continue"
+        if res.get("ok"):
+            deleted = res.get("deleted") or {}
+            l0 = int(deleted.get("l0_removed", 0))
+            l1 = int(deleted.get("l1_scrubbed", 0))
+            l2 = int(deleted.get("l2_retracted", 0))
+            total = l0 + l1 + l2
+            counts_str = f"L0={l0}, L1={l1}, L2={l2}"
+            if total > 0:
+                if color:
+                    _emit(
+                        f"  {SG_PEACH}Forgot{RESET} {SG_MUTED}{topic!r}{RESET}  "
+                        f"{SG_FAINT}({counts_str}){RESET}"
+                    )
+                else:
+                    _emit(f"  Forgot {topic!r} ({counts_str})")
+            else:
+                msg = f"  No stored memory matched {topic!r} ({counts_str})."
+                _emit(f"{SG_FAINT}{msg}{RESET}" if color else msg)
+        else:
+            err = str(res.get("error") or res.get("message") or "Forget failed.")
+            _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{err}{RESET}" if color else f"  error: {err}")
+        return "continue"
+
+    if low == "/memory" or low.startswith("/memory "):
+        parts = line.strip().split(None, 2)
+        if len(parts) >= 2 and parts[1].lower() == "undo":
+            target_id = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+            undo_fn = getattr(session, "undo_memory_event", None)
+            if not callable(undo_fn):
+                msg = "  /memory undo is unavailable for this session."
+                _emit(f"{SG_PINK}{msg}{RESET}" if color else msg)
+                return "continue"
+            try:
+                res = undo_fn(target_id)
+            except Exception as exc:  # noqa: BLE001
+                _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{exc}{RESET}" if color else f"  error: {exc}")
+                return "continue"
+            if res.get("ok"):
+                eid = str(res.get("event_id") or "")
+                pill = str(res.get("pill") or "")
+                msg = str(res.get("message") or (f"Undid {pill}" if pill else f"Undid {eid}"))
+                id_tag = f"  [{eid[:12]}]" if eid else ""
+                if color:
+                    _emit(
+                        f"  {SG_PEACH}Memory undo:{RESET} {SG_MUTED}{msg}{RESET}"
+                        f"{SG_FAINT}{id_tag}{RESET}"
+                    )
+                else:
+                    _emit(f"  Memory undo: {msg}{id_tag}")
+            else:
+                msg = str(res.get("message") or "Nothing to undo in memory.")
+                _emit(f"  {SG_FAINT}{msg}{RESET}" if color else f"  {msg}")
+            return "continue"
+
+        if len(parts) >= 2:
+            msg = "  Usage: /memory [undo [event_id]]"
+            _emit(f"{SG_FAINT}{msg}{RESET}" if color else msg)
+            return "continue"
+
+        events_fn = getattr(session, "recent_memory_events", None)
+        if not callable(events_fn):
+            msg = "  /memory is unavailable for this session."
+            _emit(f"{SG_PINK}{msg}{RESET}" if color else msg)
+            return "continue"
+        try:
+            events = list(events_fn(limit=10) or [])
+        except Exception as exc:  # noqa: BLE001
+            _emit(f"  {SG_PINK}error{RESET} {SG_MUTED}{exc}{RESET}" if color else f"  error: {exc}")
+            return "continue"
+        if not events:
+            msg = "  No recent memory updates yet."
+            _emit(f"{SG_FAINT}{msg}{RESET}" if color else msg)
+            return "continue"
+        header = "  Recent memory updates:"
+        _emit(f"{BOLD}{SG_MUTED}{header}{RESET}" if color else header)
+        for ev in events:
+            eid = str(ev.get("event_id") or "")
+            short_id = eid[:12] if eid else "-"
+            pill = str(ev.get("summary_pill") or ev.get("action") or "memory update")
+            undone = bool(ev.get("undone", False))
+            reversible = bool(ev.get("reversible", True))
+            if undone:
+                tag = "undone"
+            elif reversible:
+                tag = "reversible"
+            else:
+                tag = "locked"
+            if color:
+                _emit(
+                    f"  {SG_BLUE}{short_id:<12}{RESET}  {SG_MUTED}{pill}{RESET}  "
+                    f"{SG_FAINT}({tag}){RESET}"
+                )
+            else:
+                _emit(f"  {short_id:<12}  {pill}  ({tag})")
+        hint = "  Use /memory undo [id] to revert a memory update."
+        _emit(f"{SG_FAINT}{hint}{RESET}" if color else hint)
+        return "continue"
+
     if low == "/undo":
         res = session.undo_last_edit()
         if res.get("ok"):
@@ -1438,7 +1602,7 @@ def _run_chat_stream_turn(
     session: Any,
     line: str,
     *,
-    images: list[Any],
+    images: list[str],
     web_on: bool,
     think_mode: Literal["full", "compact", "off"],
     model_label: str,
@@ -1449,7 +1613,13 @@ def _run_chat_stream_turn(
     input_fn: Any = None,
 ) -> dict[str, Any] | None:
     """Execute one streaming chat turn with TurnRenderer + inline tool permission prompts."""
-    from sg_infer.terminal_ui import TurnRenderer, prompt_tool_permission
+    from sg_infer.terminal_ui import (
+        RESET,
+        SG_FAINT,
+        SG_MUTED,
+        TurnRenderer,
+        prompt_tool_permission,
+    )
 
     renderer = TurnRenderer(
         model_label=model_label,
@@ -1489,33 +1659,110 @@ def _run_chat_stream_turn(
         elif etype == "tool_done":
             renderer.on_tool_done(ok=bool(ev.get("ok", True)))
         elif etype == "tool_denied":
-            pass
+            pass  # Already acknowledged inline by prompt_tool_permission
         elif etype == "text" and ev.get("delta"):
             renderer.on_text(str(ev["delta"]))
         elif etype == "done":
             done_ev = ev
             renderer.on_done(ev)
+            mem_evs = ev.get("memory_events") or []
+            if isinstance(mem_evs, list) and mem_evs:
+                pills: list[str] = []
+                for mev in mem_evs:
+                    if isinstance(mev, dict):
+                        p = str(mev.get("summary_pill") or mev.get("predicate") or "").strip()
+                    elif hasattr(mev, "summary_pill") and callable(mev.summary_pill):
+                        p = str(mev.summary_pill()).strip()
+                    else:
+                        p = str(mev).strip()
+                    if p and p not in pills:
+                        pills.append(p)
+                if pills:
+                    use_color = (
+                        bool(force_color)
+                        if force_color is not None
+                        else bool(getattr(stream, "isatty", lambda: False)())
+                    )
+                    pill_text = "; ".join(pills[:3])
+                    if len(pills) > 3:
+                        pill_text += f"; +{len(pills) - 3} more"
+                    if use_color:
+                        stream.write(
+                            f"  {SG_FAINT}· remembered: {SG_MUTED}{pill_text}"
+                            f"{SG_FAINT}  (/memory undo){RESET}\n"
+                        )
+                    else:
+                        stream.write(f"  · remembered: {pill_text}  (/memory undo)\n")
+                    stream.flush()
         elif etype == "error":
             renderer.on_error(str(ev.get("detail") or "unknown error"))
     return done_ev
 
 
-def _run_terminal_chat(
-    *,
-    workspace: Optional[Path] = None,
-    safe: bool = False,
-    yolo: bool = False,
-    no_web: bool = False,
-    no_think: bool = False,
-    think: str = "compact",
-    resume: Optional[str] = None,
-    model: Optional[str] = None,
-    drafter_path: Optional[Path] = None,
-    image: Optional[list[Path]] = None,
-    prompt: Optional[str] = None,
-    dry_run: bool = False,
+@app.command()
+def chat(
+    workspace: Optional[Path] = typer.Option(
+        None,
+        "--workspace",
+        help="Project folder for workspace tools (auto-uses current directory in interactive TTY unless --safe).",
+    ),
+    safe: bool = typer.Option(
+        False,
+        "--safe",
+        help="Disable all cwd/workspace/shell tools (keeps only auto-allowed everyday tools).",
+    ),
+    yolo: bool = typer.Option(
+        False,
+        "--yolo",
+        help="Auto-approve workspace file edits and shell commands for this session without prompting.",
+    ),
+    no_web: bool = typer.Option(
+        False,
+        "--no-web",
+        help="Start offline without web search.",
+    ),
+    no_think: bool = typer.Option(
+        False,
+        "--no-think",
+        help="Disable streaming thinking tokens (direct answers only).",
+    ),
+    think: str = typer.Option(
+        "full",
+        "--think",
+        help="Initial thinking display mode: compact | full | off.",
+    ),
+    resume: Optional[str] = typer.Option(
+        None,
+        "--resume",
+        help="Resume a saved session by index, ID, or 'last'.",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="Override default Wave 3.5 model path.",
+    ),
+    drafter_path: Optional[Path] = typer.Option(
+        None,
+        "--drafter-path",
+        help="Override default B34-v2.1 fast drafter path.",
+    ),
+    image: Optional[list[Path]] = typer.Option(
+        None,
+        "--image",
+        help="Optional image(s) to attach to your first message.",
+    ),
+    prompt: Optional[str] = typer.Option(
+        None,
+        "--prompt",
+        help="Optional one-shot question.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Print resolved zero-knob daily stack without loading GPU weights.",
+    ),
 ) -> None:
-    """Run the zero-knob daily terminal chat session."""
+    """Zero-knob daily terminal chat (Maple + speculative drafter + screened Q8 head + memory + everyday tools + inline approvals)."""
     import sys
 
     from sg_infer.runtime.daily_chat import DailyChatSession
@@ -1530,54 +1777,42 @@ def _run_terminal_chat(
         raise typer.BadParameter("--think must be one of: compact, full, off")
     if no_think:
         norm_think = "off"
-    think_mode: Literal["full", "compact", "off"] = cast(
-        Literal["full", "compact", "off"], norm_think
-    )
+    think_mode: Literal["full", "compact", "off"] = cast(Literal["full", "compact", "off"], norm_think)
 
     is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
     if safe:
         effective_workspace: Path | None = None
-        perm_mode: Literal["safe", "interactive", "yolo"] = "safe"
+        perm_mode: Literal["safe", "ask", "yolo"] = "safe"
     elif workspace is not None:
         effective_workspace = workspace
-        perm_mode = "yolo" if yolo else ("interactive" if (prompt is None and is_tty) else "yolo")
+        perm_mode = "yolo" if yolo else ("ask" if (prompt is None and is_tty) else "yolo")
     elif yolo:
         effective_workspace = Path.cwd()
         perm_mode = "yolo"
     elif prompt is None and not dry_run and is_tty:
         effective_workspace = Path.cwd()
-        perm_mode = "interactive"
+        perm_mode = "ask"
     else:
         effective_workspace = None
         perm_mode = "safe"
-
-    def _resolve_local_img(p: Path) -> Path:
-        resolved = p.expanduser()
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Image not found: {resolved}")
-        return resolved
-
-    pending_images: list[Any] = []
-    if image and not dry_run:
-        try:
-            pending_images = [_resolve_local_img(p) for p in image]
-        except FileNotFoundError as exc:
-            typer.echo(f"ERROR: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
 
     try:
         session = DailyChatSession.from_defaults(
             model=model,
             drafter_path=str(drafter_path) if drafter_path is not None else None,
             workspace=effective_workspace,
-            permission_mode=perm_mode,
             enable_everyday_tools=True,
-            auto_download=not dry_run,
-            think_mode=think_mode,
+            permission_mode=perm_mode,
         )
-    except (ModelDownloadError, FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError) as exc:
         typer.echo(f"ERROR: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+    def _to_data_url(p: Path) -> Path:
+        resolved = p.expanduser()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Image not found: {resolved}")
+        return resolved
 
     try:
         if resume is not None and not dry_run:
@@ -1593,10 +1828,11 @@ def _run_terminal_chat(
             return
 
         web_on = not no_web
+        pending_urls = [_to_data_url(p) for p in (image or [])]
         if prompt is not None:
             for ev in session.stream_chat(
                 prompt,
-                images=pending_images,
+                images=pending_urls,
                 web_search=web_on,
                 thinking=(think_mode != "off"),
                 interactive_permissions=False,
@@ -1644,7 +1880,7 @@ def _run_terminal_chat(
         )
         typer.echo(
             f"  {SG_FAINT}"
-            "/think compact|full|off · /web on|off · /paste · /diff · /undo · /search · /resume · exit"
+            "/think compact|full|off · /web on|off · /profile · /memory · /forget · /diff · /undo · /help · exit"
             f"{RESET}"
         )
         typer.echo("")
@@ -1670,7 +1906,7 @@ def _run_terminal_chat(
         repl_state: dict[str, Any] = {
             "web_on": web_on,
             "think_mode": think_mode,
-            "pending_urls": pending_images,
+            "pending_urls": pending_urls,
         }
 
         while True:
@@ -1691,7 +1927,7 @@ def _run_terminal_chat(
                 line,
                 session,
                 repl_state,
-                to_data_url=_resolve_local_img,
+                to_data_url=_to_data_url,
                 out_stream=sys.stdout,
                 color=out_is_tty,
             )
@@ -1711,92 +1947,11 @@ def _run_terminal_chat(
                 model_label=model_label,
                 stream=sys.stdout,
                 animate=out_is_tty,
-                interactive_permissions=bool(
-                    st.get("workspace_tools") and perm_mode == "interactive"
-                ),
+                interactive_permissions=bool(st.get("workspace_tools") and perm_mode == "ask"),
             )
     finally:
         session.close()
 
-
-@app.command()
-def chat(
-    workspace: Optional[Path] = typer.Option(
-        None,
-        "--workspace",
-        help="Project folder for workspace tools (auto-uses cwd in interactive TTY unless --safe).",
-    ),
-    safe: bool = typer.Option(
-        False,
-        "--safe",
-        help="Disable all cwd/workspace/shell tools (keeps only Tier-0 auto-allowed everyday tools).",
-    ),
-    yolo: bool = typer.Option(
-        False,
-        "--yolo",
-        help="Auto-approve workspace edits and shell commands without prompting.",
-    ),
-    no_web: bool = typer.Option(
-        False,
-        "--no-web",
-        help="Start offline without web search.",
-    ),
-    no_think: bool = typer.Option(
-        False,
-        "--no-think",
-        help="Disable streaming thinking tokens (direct answers only).",
-    ),
-    think: str = typer.Option(
-        "compact",
-        "--think",
-        help="Initial thinking display mode: compact | full | off.",
-    ),
-    resume: Optional[str] = typer.Option(
-        None,
-        "--resume",
-        help="Resume a saved session by index, ID, or 'last'.",
-    ),
-    model: Optional[str] = typer.Option(
-        None,
-        "--model",
-        help="Model path or 'maple' / 'standardgaussian/maple-26b-mlx' (default, auto-downloaded on first run).",
-    ),
-    drafter_path: Optional[Path] = typer.Option(
-        None,
-        "--drafter-path",
-        help="Override speculative drafter path (auto-detected from bundled drafter/ by default).",
-    ),
-    image: Optional[list[Path]] = typer.Option(
-        None,
-        "--image",
-        help="Optional image(s) to attach to your first message.",
-    ),
-    prompt: Optional[str] = typer.Option(
-        None,
-        "--prompt",
-        help="Optional one-shot question.",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Print resolved zero-knob daily stack without loading GPU weights.",
-    ),
-) -> None:
-    """Zero-knob daily terminal chat (Maple + bundled drafter + memory + everyday tools + inline approvals)."""
-    _run_terminal_chat(
-        workspace=workspace,
-        safe=safe,
-        yolo=yolo,
-        no_web=no_web,
-        no_think=no_think,
-        think=think,
-        resume=resume,
-        model=model,
-        drafter_path=drafter_path,
-        image=image,
-        prompt=prompt,
-        dry_run=dry_run,
-    )
 
 
 if __name__ == "__main__":

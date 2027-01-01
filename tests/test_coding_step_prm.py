@@ -7,16 +7,21 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from sg_infer.harness.coding_step_prm import (
+    DEFAULT_PRM_MODEL_DIR,
+    DEFAULT_PRM_TIEBREAKER_MODEL_DIR,
     BranchTrace,
     CodingStepPRM,
     TurnSnapshot,
     build_coding_step_digest,
     check_fast_kill_guard,
     discover_coding_prm_checkpoints,
+    discover_local_prm_model,
     extract_execution_features,
     heuristic_branch_score,
+    is_valid_prm_checkpoint_dir,
 )
 
 
@@ -280,3 +285,84 @@ def test_discover_coding_prm_checkpoints(tmp_path: Path) -> None:
     assert found[0]["calibrator_path"] == str((ckpt / "calibrator_q4.json").resolve())
     p_res, p_prog, p_loop = heuristic_branch_score(extract_execution_features(_good_branch()))
     assert 0.0 < p_res <= 1.0 and 0.0 <= p_prog <= 1.0 and 0.0 <= p_loop <= 1.0
+
+
+def test_discover_local_prm_model_env_override_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert DEFAULT_PRM_MODEL_DIR.name == "coding-step-prm-qwen3-1.7b-q4"
+    assert DEFAULT_PRM_TIEBREAKER_MODEL_DIR.name == "coding-step-prm-qwen3-4b-q4"
+
+    fast_dir = tmp_path / "fast-1.7b-q4"
+    fast_dir.mkdir()
+    (fast_dir / "config.json").write_text("{}", encoding="utf-8")
+    # Missing .safetensors -> invalid
+    assert is_valid_prm_checkpoint_dir(fast_dir) is False
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(fast_dir))
+    assert discover_local_prm_model("fast") is None
+
+    # Adding .safetensors -> valid
+    (fast_dir / "model.safetensors").write_bytes(b"fake")
+    assert is_valid_prm_checkpoint_dir(fast_dir) is True
+    assert discover_local_prm_model("fast") == fast_dir.resolve()
+
+    # Tiebreaker with sharded safetensors
+    tb_dir = tmp_path / "tb-4b-q4"
+    tb_dir.mkdir()
+    (tb_dir / "config.json").write_text("{}", encoding="utf-8")
+    (tb_dir / "model-00001-of-00002.safetensors").write_bytes(b"fake")
+    monkeypatch.setenv("SPRUCE_PRM_TIEBREAKER_MODEL_DIR", str(tb_dir))
+    assert discover_local_prm_model("tiebreaker") == tb_dir.resolve()
+
+    # Missing config.json -> invalid
+    no_cfg = tmp_path / "no-cfg"
+    no_cfg.mkdir()
+    (no_cfg / "model.safetensors").write_bytes(b"fake")
+    monkeypatch.setenv("SPRUCE_PRM_TIEBREAKER_MODEL_DIR", str(no_cfg))
+    assert discover_local_prm_model("tiebreaker") is None
+
+    # Nonexistent path & empty env var -> None
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(tmp_path / "missing"))
+    assert discover_local_prm_model("fast") is None
+    # CodingStepPRM(model_path="auto") gracefully falls back to heuristic when missing
+    prm_missing = CodingStepPRM(model_path="auto", backend="auto")
+    assert prm_missing.backend == "heuristic"
+    assert prm_missing.model_path is None
+
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", "")
+    assert discover_local_prm_model("fast") is None
+
+    # Explicit heuristic ignores valid checkpoint without touching Metal
+    monkeypatch.setenv("SPRUCE_PRM_MODEL_DIR", str(fast_dir))
+    prm_heur = CodingStepPRM(model_path="auto", backend="heuristic")
+    assert prm_heur.backend == "heuristic"
+    assert prm_heur.model_path is None
+
+    with pytest.raises(ValueError, match="Unknown PRM model kind"):
+        discover_local_prm_model("invalid")  # type: ignore[arg-type]
+
+
+def test_rank_candidates_orders_by_p_resolve_and_reuses_prefix() -> None:
+    def _margin_fn(prompt: str) -> float:
+        return 3.0 if "move_to_end" in prompt else 0.2
+
+    mock_eng = _MockMetalEngine(_margin_fn)
+    prm = CodingStepPRM(metal_engine=mock_eng)
+    c_weak = BranchTrace(
+        branch_id="b_hack",
+        turns=(
+            TurnSnapshot(1, "edit_hunk", "pkg/engine.py", "APPLIED", 0, files_edited=("pkg/engine.py",)),
+            TurnSnapshot(2, "run_scoped_tests", "pytest -q", '{"passed": true, "exit_code": 0, "passed_count": 4, "failed_count": 0, "error_count": 0}', 0),
+        ),
+        current_diff="--- a/pkg/engine.py\n+++ b/pkg/engine.py\n+return 0\n",
+        modified_files=("pkg/engine.py",),
+        ast_valid_override=True,
+    )
+    c_strong = _good_branch("b_clean")
+    ranked = prm.rank_candidates("Fix TTLCache eviction", "- pkg/engine.py", [c_weak, c_strong], turn=2)
+    assert [s.branch_id for s in ranked] == ["b_clean", "b_hack"]
+    assert ranked[0].p_resolve > ranked[1].p_resolve
+    # 1 warm prefix call + 2 candidate calls with shared prefix reuse
+    assert len(mock_eng.calls) == 3
+    assert mock_eng.calls[1]["reused"] > 40
+    assert mock_eng.calls[2]["reused"] > 40

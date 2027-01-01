@@ -32,6 +32,7 @@ import copy
 import json
 import logging
 import math
+import os
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -56,6 +57,16 @@ MAX_ACTION_LINES = 5
 MAX_ACTION_LINE_CHARS = 84
 MAX_DIFF_CHARS = 240
 MAX_LAST_EXEC_CHARS = 160
+
+PRM_MODEL_DIR_ENV = "SPRUCE_PRM_MODEL_DIR"
+PRM_TIEBREAKER_MODEL_DIR_ENV = "SPRUCE_PRM_TIEBREAKER_MODEL_DIR"
+
+DEFAULT_PRM_MODEL_DIR: Path = (
+    Path.home() / ".cache" / "sg-infer" / "models" / "coding-step-prm-qwen3-1.7b-q4"
+)
+DEFAULT_PRM_TIEBREAKER_MODEL_DIR: Path = (
+    Path.home() / ".cache" / "sg-infer" / "models" / "coding-step-prm-qwen3-4b-q4"
+)
 
 DEFAULT_PRM_SEARCH_ROOTS: tuple[Path, ...] = (
     Path.home() / ".cache" / "sg-infer" / "models",
@@ -136,6 +147,7 @@ class BranchTrace:
         worktree_path: str | Path | None = None,
         max_turns: int = 8,
         format_nudges: int = 0,
+        ast_valid_override: bool | None = None,
     ) -> BranchTrace:
         """Directly construct a `BranchTrace` from `swe_search.py`'s `ActiveContextFolder.build_messages()`."""
         turns: list[TurnSnapshot] = []
@@ -239,6 +251,7 @@ class BranchTrace:
             modified_files=tuple(str(x) for x in modified_files),
             worktree_path=str(worktree_path) if worktree_path is not None else None,
             max_turns=int(max_turns),
+            ast_valid_override=ast_valid_override,
             format_nudges=int(format_nudges),
         )
 
@@ -757,6 +770,52 @@ def _resolve_pass_fail_ids(tokenizer: Any) -> tuple[int, int]:
     return int(p[0]), int(f[0])
 
 
+def is_valid_prm_checkpoint_dir(path: str | Path | None) -> bool:
+    """Return True iff `path` is a directory containing `config.json` and at least one `.safetensors` file."""
+    if path is None:
+        return False
+    p = Path(path).expanduser()
+    if not p.is_dir():
+        return False
+    if not (p / "config.json").is_file():
+        return False
+    return any(f.is_file() for f in p.glob("*.safetensors"))
+
+
+def discover_local_prm_model(
+    kind: Literal["fast", "tiebreaker"] = "fast",
+) -> Path | None:
+    """Auto-discover a local staged Q4 ExecStepPRM checkpoint (`fast`=1.7b-q4, `tiebreaker`=4b-q4).
+
+    Honors `SPRUCE_PRM_MODEL_DIR` (`kind="fast"`) and `SPRUCE_PRM_TIEBREAKER_MODEL_DIR`
+    (`kind="tiebreaker"`). Returns the resolved checkpoint `Path` iff the directory exists
+    and contains both `config.json` and at least one `.safetensors` shard; otherwise `None`.
+    """
+    norm_kind = str(kind).strip().lower()
+    if norm_kind == "fast":
+        env_var = PRM_MODEL_DIR_ENV
+        default_dir = DEFAULT_PRM_MODEL_DIR
+    elif norm_kind == "tiebreaker":
+        env_var = PRM_TIEBREAKER_MODEL_DIR_ENV
+        default_dir = DEFAULT_PRM_TIEBREAKER_MODEL_DIR
+    else:
+        raise ValueError(
+            f"Unknown PRM model kind {kind!r}; expected 'fast' or 'tiebreaker'."
+        )
+
+    env_override = os.environ.get(env_var)
+    if env_override is not None:
+        if not env_override.strip():
+            return None
+        candidate = Path(env_override).expanduser()
+    else:
+        candidate = Path(default_dir).expanduser()
+
+    if not is_valid_prm_checkpoint_dir(candidate):
+        return None
+    return candidate.resolve()
+
+
 def discover_coding_prm_checkpoints(
     search_roots: Sequence[str | Path] = DEFAULT_PRM_SEARCH_ROOTS,
 ) -> list[dict[str, Any]]:
@@ -813,7 +872,10 @@ class CodingStepPRM:
         metal_engine: Any | None = None,
         mlx_model_and_tokenizer: tuple[Any, Any] | None = None,
     ) -> None:
-        self.model_path = Path(model_path).expanduser().resolve() if model_path is not None else None
+        if isinstance(model_path, str) and model_path.strip().lower() == "auto":
+            self.model_path = None if backend == "heuristic" else discover_local_prm_model("fast")
+        else:
+            self.model_path = Path(model_path).expanduser().resolve() if model_path is not None else None
         self.max_kv_len = int(max_kv_len)
         self._metal_engine = metal_engine
         self._mlx_model: Any = None
@@ -1129,6 +1191,32 @@ class CodingStepPRM:
             reasons=tuple(dict.fromkeys(reasons)),
         )
 
+    def rank_candidates(
+        self,
+        issue: str,
+        repo_map: str,
+        candidates: Sequence[BranchTrace],
+        *,
+        turn: int = 5,
+        skip_llm_on_fast_kill: bool = False,
+    ) -> list[BranchScore]:
+        """Score and rank candidate branches by descending `(p_resolve, llm_margin)`."""
+        if not candidates:
+            return []
+        if self.backend in ("sg_metal", "mlx"):
+            self.warm_issue_prefix(issue, repo_map)
+        scored = [
+            self.score_branch(
+                issue,
+                repo_map,
+                br,
+                turn=turn,
+                skip_llm_on_fast_kill=skip_llm_on_fast_kill,
+            )
+            for br in candidates
+        ]
+        return sorted(scored, key=lambda s: (-s.p_resolve, -s.llm_margin, s.branch_id))
+
     def stats(self) -> dict[str, Any]:
         return {
             "backend": self.backend,
@@ -1145,13 +1233,19 @@ __all__ = [
     "BranchScore",
     "BranchTrace",
     "CodingStepPRM",
+    "DEFAULT_PRM_MODEL_DIR",
+    "DEFAULT_PRM_TIEBREAKER_MODEL_DIR",
     "ExecutionFeatures",
+    "PRM_MODEL_DIR_ENV",
+    "PRM_TIEBREAKER_MODEL_DIR_ENV",
     "PruningDecision",
     "SingleBranchPruneCheck",
     "TurnSnapshot",
     "build_coding_step_digest",
     "check_fast_kill_guard",
     "discover_coding_prm_checkpoints",
+    "discover_local_prm_model",
     "extract_execution_features",
     "heuristic_branch_score",
+    "is_valid_prm_checkpoint_dir",
 ]

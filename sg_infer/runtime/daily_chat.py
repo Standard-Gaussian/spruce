@@ -1,12 +1,12 @@
 """Strictly terminal-only zero-knob daily-driver session runtime for Maple / Spruce.
 
 Zero browser, web-server UI, or HTML dependencies — designed directly for public
-``Standard-Gaussian/spruce`` (``spruce`` terminal CLI).
+``Standard-Gaussian/spruce`` (``spruce`` / ``maple`` terminal CLI).
 
 Auto-wires:
   - ``sg_infer.hub.resolve_maple_model`` (local cache or automatic HF Hub first-run download)
   - ``libsg_metal`` with automatic lossless screened exact Q8 ``lm_head``
-    (``head_mode="auto"``) + bundled speculative tree drafter
+    (``head_mode="auto"``) + bundled ``B34-v2.1`` speculative drafter
   - Tier-0 auto-allowed safe tools (``web_search``, ``web_fetch``, ``search_devdocs`` CPU
     NVMe sidecar, ``create_pdf`` & ``save_file`` strictly confined to ``~/Downloads/Maple/``)
   - Tier-1 Claude Code–style workspace tools (``build_repo_map``, ``find_symbol``,
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import inspect
 import json
 import logging
 import os
@@ -43,8 +44,8 @@ from sg_infer.harness.code_tools import TraceLogStore
 from sg_infer.harness.devdocs_tool import build_devdocs_tool_spec
 from sg_infer.harness.export_tools import build_export_tool_specs
 from sg_infer.harness.memory_skills import EvidenceSource, TrustTier, format_provenance_block
+from sg_infer.harness.permissions import TIER0_SAFE_TOOLS as _BASE_TIER0_SAFE_TOOLS
 from sg_infer.harness.permissions import (
-    TIER0_SAFE_TOOLS,
     ActionPreview,
     PermissionManager,
     PermissionMode,
@@ -82,6 +83,18 @@ from sg_infer.types import ToolCallResult
 logger = logging.getLogger(__name__)
 
 SCREENED_HEAD_SIDECAR_FILENAME = "screened_lm_head.safetensors"
+DEFAULT_USER_PROFILE_MD_PATH: Path = (
+    Path.home() / ".local" / "share" / "standard-gaussian" / "USER_PROFILE.md"
+)
+_MEMORY_TIER0_TOOLS: frozenset[str] = frozenset(
+    {
+        "search_memory",
+        "remember_fact",
+        "forget_memory",
+        "unfold_trace",
+    }
+)
+TIER0_SAFE_TOOLS: frozenset[str] = _BASE_TIER0_SAFE_TOOLS | _MEMORY_TIER0_TOOLS
 
 DEFAULT_SAFE_SYSTEM_PROMPT = (
     "You are Maple, Standard Gaussian's private local assistant running on Apple Silicon. "
@@ -96,7 +109,12 @@ DEFAULT_SAFE_SYSTEM_PROMPT = (
     "or compact JS pixel-grid/canvas arrays instead. "
     "When web search is enabled and a question depends on current events or live facts, "
     "search the web and cite sources briefly. If an image or screenshot is attached, analyze "
-    "it directly and accurately."
+    "it directly and accurately. "
+    "You have persistent local memory (global user profile + per-project memory) and "
+    "context-recovery tools (`search_memory`, `remember_fact`, `forget_memory`, "
+    "`search_devdocs`, `unfold_trace`). "
+    "Whenever user or project preferences, past facts, API details, or collapsed logs are not "
+    "in your active window, you MUST search memory, docs, or traces rather than guessing."
 )
 
 DEFAULT_SAFE_CHAT_SYSTEM_PROMPT = DEFAULT_SAFE_SYSTEM_PROMPT
@@ -118,7 +136,12 @@ DEFAULT_WORKSPACE_SYSTEM_PROMPT = (
     "the live `http://localhost:<port>` URL and PID. "
     "(3) NEVER output raw Base64 PNG/JPEG strings (`data:image/png;base64,...`) in HTML/JS/CSS; "
     "use inline `<svg>` or compact JavaScript pixel-grid/canvas arrays instead. "
-    "(4) Inspect symbols before editing, run scoped tests to verify fixes, and respect user approvals."
+    "(4) Inspect symbols before editing, run scoped tests to verify fixes, and respect user approvals. "
+    "You have persistent local memory (global user profile + per-project memory) and "
+    "context-recovery tools (`search_memory`, `remember_fact`, `forget_memory`, "
+    "`search_devdocs`, `unfold_trace`). "
+    "Whenever user or project preferences, past facts, API details, or collapsed logs are not "
+    "in your active window, you MUST search memory, docs, or traces rather than guessing."
 )
 
 _THOUGHT_BLOCK_RE = re.compile(
@@ -153,7 +176,7 @@ def _clean_stream_piece(raw: str) -> str:
 def _friendly_model_name(model_id: str) -> str:
     raw = Path(model_id).name if "/" in model_id else model_id
     low = raw.lower()
-    if "maple" in low:
+    if "maple" in low or "wave3.5" in low or "wave35" in low:
         return "Maple"
     return raw
 
@@ -168,26 +191,8 @@ def detect_screened_head_sidecar(model_path: str | Path | None) -> Path | None:
     return sidecar.resolve() if sidecar.is_file() else None
 
 
-def resolve_default_daily_paths(
-    *,
-    model: str | None = None,
-    drafter_path: str | None = None,
-    auto_download: bool = True,
-) -> tuple[str, str | None]:
-    """Resolve default Maple model and optional bundled drafter directory."""
-    return resolve_maple_model(
-        model=model,
-        drafter_path=drafter_path,
-        auto_download=auto_download,
-    )
-
-
 def _resolve_image_inputs(images: Sequence[str | Path]) -> tuple[list[Path], list[Path]]:
-    """Resolve local file paths and base64 ``data:image/...`` URLs into local image paths.
-
-    Returns ``(resolved_paths, temp_paths_to_cleanup)``. Local files supplied by the caller
-    are never deleted; only temp files decoded from base64 data URLs are cleaned up.
-    """
+    """Resolve local file paths and base64 ``data:image/...`` URLs into local image paths."""
     resolved: list[Path] = []
     temp_paths: list[Path] = []
     try:
@@ -220,14 +225,9 @@ def _resolve_image_inputs(images: Sequence[str | Path]) -> tuple[list[Path], lis
                 resolved.append(tp)
                 temp_paths.append(tp)
                 continue
-            low = raw.strip().lower()
-            if low.startswith(("http://", "https://", "ftp://")):
-                raise ValueError(
-                    f"Image #{idx + 1} must be a local file path or base64 data:image/... URL."
-                )
-            cand = Path(raw).expanduser()
-            if cand.is_file():
-                resolved.append(cand)
+            p = Path(raw).expanduser()
+            if p.is_file():
+                resolved.append(p)
                 continue
             raise ValueError(
                 f"Image #{idx + 1} must be a local file path or base64 data:image/... URL."
@@ -239,6 +239,179 @@ def _resolve_image_inputs(images: Sequence[str | Path]) -> tuple[list[Path], lis
     return resolved, temp_paths
 
 
+_DISABLE_SCOPE_VALUES: frozenset[str] = frozenset(
+    {"", "none", "off", "false", "disabled"}
+)
+
+
+def _resolve_profile_md_path(
+    profile_md_path: str | Path | None,
+    *,
+    global_user_db_path: str | Path | None = None,
+) -> str | None:
+    if profile_md_path is None:
+        return None
+    raw = str(profile_md_path).strip()
+    if raw.lower() in _DISABLE_SCOPE_VALUES:
+        return None
+    if raw.lower() == "auto":
+        env_override = os.environ.get("SG_USER_PROFILE_MD_PATH")
+        if env_override is not None and env_override.strip():
+            env_raw = env_override.strip()
+            if env_raw.lower() in _DISABLE_SCOPE_VALUES:
+                return None
+            if env_raw.lower() != "auto":
+                return str(Path(env_raw).expanduser())
+        if global_user_db_path is not None:
+            gdb = str(global_user_db_path).strip()
+            if gdb.lower() in _DISABLE_SCOPE_VALUES or gdb == ":memory:":
+                return None
+            if gdb.lower() != "auto":
+                return str(Path(gdb).expanduser().resolve().parent / "USER_PROFILE.md")
+        return str(DEFAULT_USER_PROFILE_MD_PATH)
+    return str(Path(raw).expanduser())
+
+
+def _memory_backend_name(memory: Any) -> str:
+    """Resolve the active memory backend string cleanly via `memory.stats()`."""
+    if memory is None:
+        return "none"
+    try:
+        stats = memory.stats() if hasattr(memory, "stats") and callable(memory.stats) else None
+        if isinstance(stats, dict) and stats.get("backend") is not None:
+            return str(stats["backend"])
+    except Exception:  # noqa: BLE001
+        pass
+    return str(getattr(memory, "backend_name", "auto"))
+
+
+def _normalize_memory_event(ev: Any) -> dict[str, Any]:
+    if hasattr(ev, "to_dict") and callable(ev.to_dict):
+        d = dict(ev.to_dict())
+    elif isinstance(ev, dict):
+        d = dict(ev)
+    else:
+        d = {
+            "event_id": str(getattr(ev, "event_id", "")),
+            "action": str(getattr(ev, "action", "")),
+            "predicate": str(getattr(ev, "predicate", "")),
+            "old_value": getattr(ev, "old_value", None),
+            "new_value": getattr(ev, "new_value", None),
+            "reversible": bool(getattr(ev, "reversible", True)),
+            "undone": bool(getattr(ev, "undone", False)),
+        }
+    if "summary_pill" not in d:
+        pill_fn = getattr(ev, "summary_pill", None)
+        if callable(pill_fn):
+            d["summary_pill"] = str(pill_fn())
+        else:
+            pred = d.get("predicate") or d.get("l0_key") or d.get("action") or "memory"
+            val = d.get("new_value") if d.get("new_value") is not None else d.get("old_value", "")
+            d["summary_pill"] = f"{pred}: {val}".strip(": ")
+    return d
+
+
+def _observe_turn_safe(
+    memory: Any,
+    user_prompt: str,
+    assistant_answer: str,
+    *,
+    session_id: str,
+    project_hint: bool = False,
+) -> list[dict[str, Any]]:
+    """Run passive `<1 ms` CPU post-turn observation without ever crashing chat."""
+    observe_fn = getattr(memory, "observe_turn", None)
+    if not callable(observe_fn):
+        return []
+    try:
+        try:
+            obs = observe_fn(
+                user_prompt,
+                assistant_answer,
+                session_id=session_id,
+                project_hint=project_hint,
+            )
+        except TypeError:
+            obs = observe_fn(
+                user_prompt,
+                assistant_answer,
+                session_id=session_id,
+            )
+        raw_events = (
+            obs.get("events")
+            if isinstance(obs, dict)
+            else getattr(obs, "events", None)
+        )
+        if raw_events:
+            return [_normalize_memory_event(ev) for ev in raw_events]
+    except Exception:  # noqa: BLE001
+        logger.debug("Passive post-turn memory observation failed", exc_info=True)
+    return []
+
+
+def _recall_for_turn(memory: Any, prompt: str, *, top_k: int = 6) -> list[Any]:
+    fed_fn = getattr(memory, "recall_federated", None)
+    recalled: list[Any] = []
+    if callable(fed_fn):
+        try:
+            recalled = list(fed_fn(prompt, top_k=top_k))
+        except TypeError:
+            recalled = list(fed_fn(prompt))
+        except Exception:  # noqa: BLE001
+            logger.debug("recall_federated failed; falling back to recall()", exc_info=True)
+            recalled = []
+    if not recalled:
+        recall_fn = getattr(memory, "recall", None)
+        if callable(recall_fn):
+            recalled = list(recall_fn(prompt, top_k=top_k, min_trust=TrustTier.L1_EPISODIC_NOTE))
+    if not recalled:
+        return []
+    resolve_fn = getattr(memory, "resolve_conflicts", None)
+    if callable(resolve_fn):
+        resolved, _ = resolve_fn(recalled)
+        return list(resolved)
+    return recalled
+
+
+def _register_memory_tools(
+    reg: ToolRegistry,
+    memory_provider_getter: Callable[[], Any],
+    *,
+    trace_store: TraceLogStore | None = None,
+    workspace_root: Path | None = None,
+) -> list[str]:
+    try:
+        from sg_infer.harness.memory_tools import build_memory_tool_specs
+    except ImportError:
+        logger.debug("sg_infer.harness.memory_tools unavailable; skipping memory tool registration")
+        return []
+    specs = build_memory_tool_specs(
+        memory_provider_getter,
+        trace_store=trace_store,
+        workspace_root=workspace_root,
+    )
+    registered: list[str] = []
+    for spec in specs:
+        reg.register(spec, overwrite=True)
+        registered.append(spec.name)
+    return registered
+
+
+
+def resolve_default_daily_paths(
+    *,
+    model: str | None = None,
+    drafter_path: str | None = None,
+    auto_download: bool = True,
+) -> tuple[str, str | None]:
+    """Resolve default Maple model and optional bundled drafter directory."""
+    return resolve_maple_model(
+        model=model,
+        drafter_path=drafter_path,
+        auto_download=auto_download,
+    )
+
+
 def build_daily_assistant_config(
     *,
     model: str | None = None,
@@ -246,6 +419,8 @@ def build_daily_assistant_config(
     workspace: Path | None = None,
     enable_web_tools: bool = True,
     auto_download: bool = True,
+    global_user_db_path: str | Path | None = "auto",
+    profile_md_path: str | Path | None = "auto",
 ) -> AssistantStackConfig:
     """Resolve Maple model + bundled drafter and build a terminal-only ``AssistantStackConfig``."""
     resolved_model, resolved_drafter = resolve_maple_model(
@@ -258,22 +433,38 @@ def build_daily_assistant_config(
         if workspace is not None
         else str(get_spruce_cache_dir() / "chat_sandbox")
     )
-    return AssistantStackConfig(
-        profile="byo",
-        model=resolved_model,
-        strong_model=None,
-        engine_backend="sg_metal",
-        drafter_path=resolved_drafter,
-        memory_backend="auto",
-        kv_cache_mode="kivi_q4",
-        workspace_root=ws_root,
-        enable_web_tools=enable_web_tools,
-        system_prompt=(
+    if global_user_db_path is None:
+        eff_global_db: str | None = None
+    elif str(global_user_db_path).strip().lower() == "auto":
+        eff_global_db = os.environ.get("SG_GLOBAL_USER_DB_PATH", "auto")
+    else:
+        eff_global_db = str(Path(str(global_user_db_path)).expanduser())
+    eff_profile_md = _resolve_profile_md_path(
+        profile_md_path,
+        global_user_db_path=eff_global_db,
+    )
+    cfg_kwargs: dict[str, Any] = {
+        "profile": "byo",
+        "model": resolved_model,
+        "strong_model": None,
+        "engine_backend": "sg_metal",
+        "drafter_path": resolved_drafter,
+        "memory_backend": "auto",
+        "kv_cache_mode": "kivi_q4",
+        "workspace_root": ws_root,
+        "enable_web_tools": enable_web_tools,
+        "system_prompt": (
             DEFAULT_WORKSPACE_SYSTEM_PROMPT
             if workspace is not None
             else DEFAULT_SAFE_SYSTEM_PROMPT
         ),
-    )
+    }
+    cfg_params = inspect.signature(AssistantStackConfig).parameters
+    if "global_user_db_path" in cfg_params:
+        cfg_kwargs["global_user_db_path"] = eff_global_db
+    if "profile_md_path" in cfg_params:
+        cfg_kwargs["profile_md_path"] = eff_profile_md
+    return AssistantStackConfig(**cfg_kwargs)
 
 
 def build_tiered_tool_registry(
@@ -285,11 +476,22 @@ def build_tiered_tool_registry(
     trace_store: TraceLogStore | None = None,
     bg_manager: BackgroundProcessManager | None = None,
     prompt_reads: bool = False,
+    memory_provider_getter: Callable[[], Any] | None = None,
 ) -> ToolRegistry:
     """Build a Claude Code–style tiered ``ToolRegistry`` (Tier-0 auto + Tier-1 gated)."""
     if workspace is not None:
         ws_root = workspace.expanduser().resolve()
-        mut_cb = permission_manager.check_tool_allowed if permission_manager is not None else None
+        raw_mut_cb = (
+            permission_manager.check_tool_allowed if permission_manager is not None else None
+        )
+
+        def _mut_cb(tool_name: str, arguments: dict[str, Any]) -> bool:
+            if tool_name in _MEMORY_TIER0_TOOLS:
+                return True
+            assert raw_mut_cb is not None
+            return raw_mut_cb(tool_name, arguments)
+
+        mut_cb = _mut_cb if raw_mut_cb is not None else None
         read_cb = (
             permission_manager.check_tool_allowed
             if (permission_manager is not None and prompt_reads)
@@ -441,19 +643,6 @@ def build_tiered_tool_registry(
             overwrite=True,
         )
         register_code_tools(reg, ws_root, trace_store=trace_store)
-        rm_spec = reg.get("build_repo_map")
-        if rm_spec is not None:
-            reg.register(
-                ToolSpec(
-                    name="repo_map",
-                    description=rm_spec.description,
-                    parameters=copy.deepcopy(rm_spec.parameters),
-                    handler=rm_spec.handler,
-                    read_only=True,
-                    source=rm_spec.source,
-                ),
-                overwrite=True,
-            )
     else:
         sandbox_dir = get_spruce_cache_dir() / "chat_sandbox"
         sandbox_dir.mkdir(parents=True, exist_ok=True)
@@ -465,7 +654,18 @@ def build_tiered_tool_registry(
     for spec in build_export_tool_specs(output_root=output_root):
         reg.register(spec, overwrite=True)
     reg.register(build_devdocs_tool_spec(bundle_dir=devdocs_dir), overwrite=True)
+    if memory_provider_getter is not None:
+        _register_memory_tools(
+            reg,
+            memory_provider_getter,
+            trace_store=trace_store,
+            workspace_root=workspace.expanduser().resolve() if workspace is not None else None,
+        )
     return reg
+
+
+_T = TypeVar("_T")
+
 
 
 def build_safe_tool_registry(
@@ -501,9 +701,6 @@ def build_safe_tool_registry(
     return reg
 
 
-_T = TypeVar("_T")
-
-
 class TerminalDailySession:
     """Thread-safe terminal-only Maple/Spruce session owning engine, memory, permissions & store."""
 
@@ -520,6 +717,7 @@ class TerminalDailySession:
         screened_head_sidecar_path: Path | None = None,
         bg_manager: BackgroundProcessManager | None = None,
         chat_temperature: float = DEFAULT_CHAT_TEMPERATURE,
+        profile_md_path: str | Path | None = None,
     ) -> None:
         self.web_assistant = web_assistant
         self.offline_assistant = offline_assistant
@@ -541,6 +739,17 @@ class TerminalDailySession:
         self.screened_head_sidecar_path = screened_head_sidecar_path
         self.bg_manager = bg_manager or BackgroundProcessManager()
         self.chat_temperature = float(chat_temperature)
+        raw_profile = (
+            profile_md_path
+            if profile_md_path is not None
+            else (
+                getattr(getattr(web_assistant, "memory", None), "profile_md_path", None)
+                or getattr(getattr(web_assistant, "config", None), "profile_md_path", None)
+            )
+        )
+        raw_global_db = getattr(getattr(web_assistant, "config", None), "global_user_db_path", None)
+        resolved_prof = _resolve_profile_md_path(raw_profile, global_user_db_path=raw_global_db)
+        self.profile_md_path: Path | None = Path(resolved_prof) if resolved_prof else None
 
     @property
     def session_id(self) -> str:
@@ -566,6 +775,8 @@ class TerminalDailySession:
         sessions_dir: Path | str | None = None,
         auto_download: bool = True,
         think_mode: str = "compact",
+        global_user_db_path: str | Path | None = "auto",
+        profile_md_path: str | Path | None = "auto",
     ) -> TerminalDailySession:
         norm_perm: PermissionMode = (
             "interactive" if permission_mode == "ask" else permission_mode
@@ -581,15 +792,18 @@ class TerminalDailySession:
         bg_mgr = BackgroundProcessManager()
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spruce-chat-worker")
 
-        def _build() -> tuple[UnifiedAssistant, UnifiedAssistant, Path | None]:
+        def _build() -> tuple[UnifiedAssistant, UnifiedAssistant, Path | None, str | None]:
             web_cfg = build_daily_assistant_config(
                 model=model,
                 drafter_path=drafter_path,
                 workspace=eff_ws,
                 enable_web_tools=True,
                 auto_download=auto_download,
+                global_user_db_path=global_user_db_path,
+                profile_md_path=profile_md_path,
             )
             trace_store = TraceLogStore()
+            mem_box: list[Any] = [None]
             # Interactive prompts happen on the CLI main thread during streaming; keep ToolPolicy
             # aligned with mode for non-interactive calls.
             web_reg = build_tiered_tool_registry(
@@ -600,8 +814,10 @@ class TerminalDailySession:
                 trace_store=trace_store,
                 bg_manager=bg_mgr,
                 prompt_reads=False,
+                memory_provider_getter=lambda: mem_box[0],
             )
             web_asst = UnifiedAssistant(web_cfg, tool_registry=web_reg)
+            mem_box[0] = web_asst.memory
             off_cfg = copy.deepcopy(web_cfg)
             off_cfg.enable_web_tools = False
             off_reg = build_tiered_tool_registry(
@@ -612,6 +828,7 @@ class TerminalDailySession:
                 trace_store=trace_store,
                 bg_manager=bg_mgr,
                 prompt_reads=False,
+                memory_provider_getter=lambda: mem_box[0],
             )
             off_asst = UnifiedAssistant(
                 off_cfg,
@@ -620,10 +837,13 @@ class TerminalDailySession:
                 tool_registry=off_reg,
             )
             sidecar = detect_screened_head_sidecar(web_cfg.model)
-            return web_asst, off_asst, sidecar
+            resolved_prof = getattr(web_asst.memory, "profile_md_path", None) or getattr(
+                web_cfg, "profile_md_path", None
+            )
+            return web_asst, off_asst, sidecar, resolved_prof
 
         try:
-            web_asst, off_asst, sidecar = executor.submit(_build).result()
+            web_asst, off_asst, sidecar, resolved_prof = executor.submit(_build).result()
         except Exception:
             executor.shutdown(wait=False)
             raise
@@ -643,6 +863,7 @@ class TerminalDailySession:
             executor=executor,
             screened_head_sidecar_path=sidecar,
             bg_manager=bg_mgr,
+            profile_md_path=resolved_prof,
         )
 
     def status(self) -> dict[str, Any]:
@@ -651,7 +872,7 @@ class TerminalDailySession:
 
             model_id = str(self.web_assistant.engine.model_id)
             model_name = _friendly_model_name(model_id)
-            mem_name = str(getattr(self.web_assistant.memory, "backend_name", "auto"))
+            mem_name = _memory_backend_name(self.web_assistant.memory)
             registered = self.web_assistant.tool_registry.tool_names()
             tier0 = [t for t in registered if t in TIER0_SAFE_TOOLS]
             auto_head = (
@@ -659,9 +880,7 @@ class TerminalDailySession:
                 if Path(model_id).expanduser().is_dir()
                 else "q4_argmax"
             )
-            screened_active = bool(
-                self.screened_head_sidecar_path is not None or auto_head == "screen_q8"
-            )
+            screened_active = bool(self.screened_head_sidecar_path is not None or auto_head == "screen_q8")
             return {
                 "ready": True,
                 "model_name": model_name,
@@ -669,7 +888,9 @@ class TerminalDailySession:
                 "drafter_active": bool(self.web_assistant.config.drafter_path),
                 "screened_head": screened_active,
                 "auto_head_mode": auto_head,
-                "memory_active": mem_name != "none",
+                "memory_active": mem_name.lower() not in ("none", "null", "disabled", ""),
+                "memory_backend": mem_name,
+                "profile_md_path": str(self.profile_md_path) if self.profile_md_path else None,
                 "vision_active": True,
                 "web_search_available": True,
                 "workspace_tools": self.workspace_enabled,
@@ -731,6 +952,35 @@ class TerminalDailySession:
             )
         return out
 
+    def _consolidate_and_refresh_locked(self, *, refresh_prefix: bool) -> None:
+        """Consolidate current session & refresh triple-cached L0 strictly at session boundaries."""
+        mem = getattr(self.web_assistant, "memory", None)
+        consolidate_fn = getattr(mem, "consolidate_session", None)
+        if callable(consolidate_fn):
+            try:
+                try:
+                    consolidate_fn(self.session_id, sync_markdown=True)
+                except TypeError:
+                    consolidate_fn(self.session_id)
+            except Exception:  # noqa: BLE001
+                logger.debug("Session consolidation failed at boundary", exc_info=True)
+        if refresh_prefix:
+            for asst in (self.web_assistant, self.offline_assistant):
+                refresh_fn = getattr(asst, "refresh_session_prefix", None)
+                if callable(refresh_fn):
+                    try:
+                        refresh_fn(clear_messages=True)
+                        continue
+                    except Exception:  # noqa: BLE001
+                        logger.debug("PrefixLockedSession refresh failed at boundary", exc_info=True)
+                sess = getattr(asst, "session", None)
+                msgs = getattr(sess, "_messages", None)
+                if isinstance(msgs, list):
+                    msgs.clear()
+
+    def _consolidate_and_refresh_boundary(self) -> None:
+        self._consolidate_and_refresh_locked(refresh_prefix=True)
+
     def resume_session(self, selector: str) -> dict[str, Any]:
         raw = str(selector or "last").strip()
         if raw.isdigit():
@@ -742,8 +992,7 @@ class TerminalDailySession:
         rec = self.session_store.load(raw)
 
         def _op() -> dict[str, Any]:
-            self.web_assistant.session._messages.clear()
-            self.offline_assistant.session._messages.clear()
+            self._consolidate_and_refresh_locked(refresh_prefix=True)
             for msg in rec.messages:
                 if msg.get("role") in ("user", "assistant"):
                     self.web_assistant.session.append_message(
@@ -973,11 +1222,19 @@ class TerminalDailySession:
                 loader = getattr(active.engine, "_ensure_loaded", None)
 
                 if not callable(loader):
-                    res = active.chat_turn(
-                        prompt,
-                        images=resolved_images or None,
-                        is_reasoning=bool(thinking),
-                    )
+                    try:
+                        res = active.chat_turn(
+                            prompt,
+                            images=resolved_images or None,
+                            is_reasoning=bool(thinking),
+                            observe_memory=False,
+                        )
+                    except TypeError:
+                        res = active.chat_turn(
+                            prompt,
+                            images=resolved_images or None,
+                            is_reasoning=bool(thinking),
+                        )
                     other.session.append_message({"role": "user", "content": prompt})
                     other.session.append_message({"role": "assistant", "content": res.answer})
                     clean_ans = _clean_display_answer(res.answer)
@@ -987,6 +1244,13 @@ class TerminalDailySession:
                         1, len(clean_ans.split())
                     )
                     self._save_turn(prompt, clean_ans)
+                    memory_events = _observe_turn_safe(
+                        active.memory,
+                        prompt,
+                        clean_ans,
+                        session_id=self.session_id,
+                        project_hint=self.workspace_enabled,
+                    )
                     if clean_ans:
                         ev_q.put({"type": "text", "delta": clean_ans})
                     ev_q.put(
@@ -999,6 +1263,7 @@ class TerminalDailySession:
                             "tokens": tok_count,
                             "tools_used": used_tools,
                             "memory_used": len(res.memory_hits),
+                            "memory_events": memory_events,
                             "web_search": bool(web_search),
                             "thinking_enabled": bool(thinking),
                             "success": bool(res.success),
@@ -1009,8 +1274,7 @@ class TerminalDailySession:
                 from sg_infer.server.app import GenerationRequest
 
                 backend = loader()
-                recalled = active.memory.recall(prompt, top_k=6, min_trust=TrustTier.L1_EPISODIC_NOTE)
-                resolved_blocks, _ = active.memory.resolve_conflicts(recalled)
+                resolved_blocks = _recall_for_turn(active.memory, prompt, top_k=6)
                 if resolved_blocks:
                     rendered_mem = "\n".join(format_provenance_block(blk) for blk in resolved_blocks)
                     effective_prompt = f"{prompt}\n\n<recalled_memory>\n{rendered_mem}\n</recalled_memory>"
@@ -1158,7 +1422,11 @@ class TerminalDailySession:
                         messages.append(asst_msg)
 
                         for tc in parsed_calls:
-                            category = classify_tool(tc.name)
+                            category = (
+                                "tier0_safe"
+                                if tc.name in _MEMORY_TIER0_TOOLS
+                                else classify_tool(tc.name)
+                            )
                             needs_interactive_prompt = (
                                 interactive_permissions
                                 and self.permission_manager.mode == "interactive"
@@ -1285,6 +1553,13 @@ class TerminalDailySession:
                 other.session.append_message({"role": "user", "content": kv_user})
                 other.session.append_message({"role": "assistant", "content": kv_answer})
                 self._save_turn(prompt, clean_answer)
+                memory_events = _observe_turn_safe(
+                    active.memory,
+                    prompt,
+                    clean_answer,
+                    session_id=self.session_id,
+                    project_hint=self.workspace_enabled,
+                )
 
                 elapsed_s = max(1e-3, time.perf_counter() - t0)
                 tok_s = (
@@ -1302,6 +1577,7 @@ class TerminalDailySession:
                         "tokens": int(total_tokens),
                         "tools_used": used_tools,
                         "memory_used": len(resolved_blocks),
+                        "memory_events": memory_events,
                         "web_search": bool(web_search),
                         "thinking_enabled": bool(thinking),
                         "loop_broken": loop_broken,
@@ -1332,10 +1608,224 @@ class TerminalDailySession:
                 break
             yield item
 
+    def _export_profile_locked(self, path: Path | None) -> str:
+        mem = getattr(self.web_assistant, "memory", None)
+        export_fn = getattr(mem, "export_profile_markdown", None)
+        md = ""
+        if callable(export_fn):
+            try:
+                md = str(export_fn(path=path) if path is not None else export_fn())
+            except TypeError:
+                md = str(export_fn(path) if path is not None else export_fn())
+            except Exception:  # noqa: BLE001
+                logger.debug("export_profile_markdown failed", exc_info=True)
+        if not md and path is not None and path.is_file():
+            md = path.read_text(encoding="utf-8", errors="replace")
+        return md
+
+    def _profile_summary_locked(self) -> dict[str, Any]:
+        mem = getattr(self.web_assistant, "memory", None)
+        fn = getattr(mem, "profile_summary", None)
+        if not callable(fn):
+            return {}
+        try:
+            res = fn()
+            return dict(res) if isinstance(res, dict) else {}
+        except Exception:  # noqa: BLE001
+            logger.debug("profile_summary failed", exc_info=True)
+            return {}
+
+    def _recent_memory_events_locked(self, limit: int = 10) -> list[dict[str, Any]]:
+        mem = getattr(self.web_assistant, "memory", None)
+        fn = getattr(mem, "recent_memory_events", None)
+        if not callable(fn):
+            return []
+        try:
+            raw = fn(limit=max(1, int(limit)))
+        except TypeError:
+            raw = fn(max(1, int(limit)))
+        except Exception:  # noqa: BLE001
+            logger.debug("recent_memory_events failed", exc_info=True)
+            return []
+        return [_normalize_memory_event(e) for e in (raw or [])]
+
+    def get_profile(self) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            path = self.profile_md_path
+            md = self._export_profile_locked(path)
+            summary = self._profile_summary_locked()
+            events = self._recent_memory_events_locked(limit=10)
+            return {
+                "markdown": md,
+                "path": str(path) if path is not None else "",
+                "summary": summary,
+                "recent_events": events,
+            }
+
+        return self._run(_op)
+
+    def sync_profile_markdown(self, md_text_or_path: str | Path | None = None) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            mem = getattr(self.web_assistant, "memory", None)
+            sync_fn = getattr(mem, "sync_from_markdown", None)
+            path = self.profile_md_path
+            if not callable(sync_fn):
+                return {
+                    "ok": False,
+                    "path": str(path) if path is not None else "",
+                    "counts": {},
+                    "summary": self._profile_summary_locked(),
+                    "error": "Memory backend does not support USER_PROFILE.md sync.",
+                }
+            if md_text_or_path is None:
+                if path is None:
+                    return {
+                        "ok": False,
+                        "path": "",
+                        "counts": {},
+                        "summary": self._profile_summary_locked(),
+                        "error": "No USER_PROFILE.md path configured.",
+                    }
+                if not path.is_file():
+                    return {
+                        "ok": False,
+                        "path": str(path),
+                        "counts": {},
+                        "summary": self._profile_summary_locked(),
+                        "error": f"Profile file not found: {path}",
+                    }
+                target: str | Path = path
+            elif isinstance(md_text_or_path, Path):
+                target = md_text_or_path.expanduser()
+                if not target.is_file():
+                    return {
+                        "ok": False,
+                        "path": str(target),
+                        "counts": {},
+                        "summary": self._profile_summary_locked(),
+                        "error": f"Profile file not found: {target}",
+                    }
+            else:
+                target = str(md_text_or_path)
+
+            counts = dict(sync_fn(target) or {})
+            if path is not None:
+                self._export_profile_locked(path)
+            summary = self._profile_summary_locked()
+            return {
+                "ok": True,
+                "path": str(path) if path is not None else "",
+                "counts": counts,
+                "summary": summary,
+            }
+
+        return self._run(_op)
+
+    def forget_memory(self, topic: str) -> dict[str, Any]:
+        clean_topic = str(topic or "").strip()
+        if not clean_topic:
+            return {"ok": False, "topic": "", "deleted": {}, "error": "Topic cannot be empty."}
+
+        def _op() -> dict[str, Any]:
+            mem = getattr(self.web_assistant, "memory", None)
+            forget_fn = getattr(mem, "forget_entity", None)
+            if not callable(forget_fn):
+                return {
+                    "ok": False,
+                    "topic": clean_topic,
+                    "deleted": {},
+                    "error": "Memory backend does not support forget_entity.",
+                }
+            try:
+                deleted = dict(forget_fn(clean_topic, reason="cli_forget") or {})
+            except TypeError:
+                deleted = dict(forget_fn(clean_topic) or {})
+            if self.profile_md_path is not None:
+                self._export_profile_locked(self.profile_md_path)
+            return {
+                "ok": True,
+                "topic": clean_topic,
+                "deleted": deleted,
+            }
+
+        return self._run(_op)
+
+    def undo_memory_event(self, event_id: str | None = None) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            mem = getattr(self.web_assistant, "memory", None)
+            undo_fn = getattr(mem, "undo_event", None)
+            if not callable(undo_fn):
+                return {
+                    "ok": False,
+                    "event_id": "",
+                    "pill": "",
+                    "message": "Memory backend does not support undo.",
+                }
+            events = self._recent_memory_events_locked(limit=20)
+            raw_eid = str(event_id or "").strip()
+            target_ev: dict[str, Any] | None = None
+            eid = ""
+            if not raw_eid:
+                for ev in events:
+                    if bool(ev.get("reversible", True)) and not bool(ev.get("undone", False)):
+                        target_ev = ev
+                        eid = str(ev.get("event_id") or "")
+                        break
+                if not eid:
+                    return {
+                        "ok": False,
+                        "event_id": "",
+                        "pill": "",
+                        "message": "No reversible memory updates to undo.",
+                    }
+            else:
+                exact = [ev for ev in events if str(ev.get("event_id") or "") == raw_eid]
+                if exact:
+                    target_ev = exact[0]
+                    eid = raw_eid
+                else:
+                    pref = [
+                        ev
+                        for ev in events
+                        if str(ev.get("event_id") or "").startswith(raw_eid)
+                    ]
+                    if len(pref) == 1:
+                        target_ev = pref[0]
+                        eid = str(pref[0].get("event_id") or "")
+                    elif len(pref) > 1:
+                        return {
+                            "ok": False,
+                            "event_id": raw_eid,
+                            "pill": "",
+                            "message": f"Ambiguous memory event ID prefix {raw_eid!r}.",
+                        }
+                    else:
+                        eid = raw_eid
+
+            pill = str(target_ev.get("summary_pill") or "") if target_ev is not None else ""
+            ok = bool(undo_fn(eid))
+            if ok and self.profile_md_path is not None:
+                self._export_profile_locked(self.profile_md_path)
+            msg = (
+                (f"Undid {pill}" if pill else f"Undid memory event {eid}")
+                if ok
+                else f"Could not undo memory event {eid} (not found, already undone, or irreversible)."
+            )
+            return {
+                "ok": ok,
+                "event_id": eid,
+                "pill": pill,
+                "message": msg,
+            }
+
+        return self._run(_op)
+
+    def recent_memory_events(self, limit: int = 10) -> list[dict[str, Any]]:
+        return self._run(lambda: self._recent_memory_events_locked(limit=limit))
+
     def reset(self) -> None:
         def _op() -> None:
-            self.web_assistant.session._messages.clear()
-            self.offline_assistant.session._messages.clear()
+            self._consolidate_and_refresh_locked(refresh_prefix=True)
             self.session_record = self.session_store.new_session(
                 self.workspace_root or Path.cwd(),
                 model_name=self.session_record.model_name,
@@ -1363,8 +1853,15 @@ class TerminalDailySession:
                 self.bg_manager.stop_all()
             except Exception:  # noqa: BLE001
                 pass
+
+            def _shutdown_op() -> None:
+                try:
+                    self._consolidate_and_refresh_locked(refresh_prefix=False)
+                finally:
+                    self.web_assistant.close()
+
             try:
-                self._run(self.web_assistant.close)
+                self._run(_shutdown_op)
             finally:
                 if self._executor is not None:
                     self._executor.shutdown(wait=True)
@@ -1374,10 +1871,11 @@ class TerminalDailySession:
 DailyChatSession = TerminalDailySession
 
 __all__ = [
+    "SCREENED_HEAD_SIDECAR_FILENAME",
     "DEFAULT_SAFE_CHAT_SYSTEM_PROMPT",
     "DEFAULT_SAFE_SYSTEM_PROMPT",
+    "DEFAULT_USER_PROFILE_MD_PATH",
     "DEFAULT_WORKSPACE_SYSTEM_PROMPT",
-    "SCREENED_HEAD_SIDECAR_FILENAME",
     "DailyChatSession",
     "TerminalDailySession",
     "build_daily_assistant_config",
