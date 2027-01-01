@@ -1,0 +1,51 @@
+"""Rollback-safe, KIVI Q4/Q2, and TurboQuant-compressed KV caches for Apple Silicon MLX."""
+
+from .rollback_cache import (
+    KIVIRollbackKVCache,
+    QuantizedRollbackKVCache,
+    RollbackKVCache,
+    RollbackRotatingKVCache,
+    make_rollback_cache,
+    set_cache_attention_mask,
+)
+from .turboquant import (
+    LLOYD_MAX_CODEBOOKS,
+    TURBOQUANT_DIAGNOSIS,
+    TurboQuantFixedKVCache,
+    TurboQuantKVCache,
+    compressed_kv_sdpa_dispatch,
+    fwht_metal,
+    get_lloyd_max_tables,
+    make_rademacher_signs,
+    parse_left_pad_lengths,
+    turboquant_dequant_v,
+    turboquant_pv_weighted_sum,
+    turboquant_qk_scores,
+    turboquant_quantize_keys,
+    turboquant_quantize_ls,
+    turboquant_quantize_values,
+)
+
+__all__ = [
+    "KIVIRollbackKVCache",
+    "LLOYD_MAX_CODEBOOKS",
+    "QuantizedRollbackKVCache",
+    "RollbackKVCache",
+    "RollbackRotatingKVCache",
+    "TURBOQUANT_DIAGNOSIS",
+    "TurboQuantFixedKVCache",
+    "TurboQuantKVCache",
+    "compressed_kv_sdpa_dispatch",
+    "fwht_metal",
+    "get_lloyd_max_tables",
+    "make_rademacher_signs",
+    "make_rollback_cache",
+    "parse_left_pad_lengths",
+    "set_cache_attention_mask",
+    "turboquant_dequant_v",
+    "turboquant_pv_weighted_sum",
+    "turboquant_qk_scores",
+    "turboquant_quantize_keys",
+    "turboquant_quantize_ls",
+    "turboquant_quantize_values",
+]

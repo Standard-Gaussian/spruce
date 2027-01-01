@@ -1,0 +1,83 @@
+"""Serving layer: OpenAI/Anthropic FastAPI server, RadixPrefixCache, and SpeculativeToolPrefetcher."""
+
+from __future__ import annotations
+
+from sg_infer.server.app import (
+    REASONING_EFFORT_BUDGETS,
+    GenerationOutput,
+    GenerationRequest,
+    InferenceBackend,
+    MLXLocalBackend,
+    MockBackend,
+    StreamChunk,
+    create_app,
+    parse_assistant_output,
+    render_prompt_canonical,
+    run_server,
+)
+from sg_infer.server.nvme_session_store import (
+    NVMeSessionStore,
+    NVMeStoreStats,
+    SessionCompatibilityError,
+    SessionCorruptedError,
+    SessionError,
+    SessionMetadata,
+    SessionRestoreResult,
+)
+from sg_infer.server.prefix_cache import (
+    PrefixMatch,
+    RadixPrefixCache,
+    clone_kv_state,
+    compute_block_hashes,
+    deserialize_kv_block_zstd,
+    extract_kv_blocks_from_cache,
+    is_kv_blocks_compatible,
+    kv_block_nbytes,
+    restore_cache_from_kv_blocks,
+    serialize_kv_block_zstd,
+)
+from sg_infer.server.spec_tool_prefetch import (
+    DEFAULT_READONLY_ALLOWLIST,
+    MUTATING_TOOL_DENYLIST,
+    PrefetchEvent,
+    PrefetchResult,
+    SpeculativeToolPrefetcher,
+    extract_completed_tool_calls,
+)
+
+__all__ = [
+    "DEFAULT_READONLY_ALLOWLIST",
+    "MUTATING_TOOL_DENYLIST",
+    "REASONING_EFFORT_BUDGETS",
+    "GenerationOutput",
+    "GenerationRequest",
+    "InferenceBackend",
+    "MLXLocalBackend",
+    "MockBackend",
+    "NVMeSessionStore",
+    "NVMeStoreStats",
+    "PrefetchEvent",
+    "PrefetchResult",
+    "PrefixMatch",
+    "RadixPrefixCache",
+    "SessionCompatibilityError",
+    "SessionCorruptedError",
+    "SessionError",
+    "SessionMetadata",
+    "SessionRestoreResult",
+    "SpeculativeToolPrefetcher",
+    "StreamChunk",
+    "clone_kv_state",
+    "compute_block_hashes",
+    "create_app",
+    "deserialize_kv_block_zstd",
+    "extract_completed_tool_calls",
+    "extract_kv_blocks_from_cache",
+    "is_kv_blocks_compatible",
+    "kv_block_nbytes",
+    "parse_assistant_output",
+    "render_prompt_canonical",
+    "restore_cache_from_kv_blocks",
+    "run_server",
+    "serialize_kv_block_zstd",
+]
